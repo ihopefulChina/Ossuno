@@ -1914,41 +1914,77 @@ struct OSSClientTests {
         #expect(requests.last?.value(forHTTPHeaderField: "Range") == nil)
     }
 
-    @Test func resumableDownloadReplacesAnEmptyLeftoverWithoutOverwriteApproval() async throws {
-        let directory = try Self.temporaryDirectory(named: "empty-leftover")
+    @Test func conditionalDownloadWithPinnedVersionAllowsMissingResponseETag() async throws {
+        let root = try Self.temporaryDirectory(named: "pinned-get")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data("same".utf8)
+        for responseETag in [nil, "different"] as [String?] {
+            let source = root.appending(path: "reply")
+            let destination = root.appending(path: UUID().uuidString)
+            try payload.write(to: source)
+            let headers = ["x-oss-version-id": "v1", "Content-Length": "4",
+                           "x-oss-hash-crc64ecma": String(CRC64XZ.checksum(payload))]
+            var response = headers
+            response["ETag"] = responseETag
+            let stub = StubOSSTransport(steps: [
+                .response(status: 200, headers: headers, data: Data()), .download(source, headers: response)
+            ])
+            do {
+                _ = try await Self.client(transport: stub).downloadResumable(
+                    key: "k", to: destination, within: root, expectedSize: 4, expectedETag: "listed", expectedVersionID: "v1")
+                #expect(responseETag == nil)
+                #expect(try Data(contentsOf: destination) == payload)
+            } catch let error as OSSServiceError {
+                #expect(responseETag != nil)
+                #expect(error.code == "RemoteObjectChanged")
+                #expect(!FileManager.default.fileExists(atPath: destination.path))
+            }
+            let get = (await stub.recordedRequests()).last
+            #expect(get?.url?.query == "versionId=v1")
+            #expect(get?.value(forHTTPHeaderField: "If-Match") == "\"listed\"")
+        }
+    }
+
+    @Test func wholeDownloadValidatesVersionAndBytesBeforePublishing() async throws {
+        for (version, payload) in [("v2", "four"), ("v1", "too long"), ("v1", "four")] {
+            let directory = try Self.temporaryDirectory(named: "versioned-download")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let staged = directory.appending(path: "response")
+            let destination = directory.appending(path: "output")
+            try Data(payload.utf8).write(to: staged)
+            let transport = StubOSSTransport(steps: [
+                .response(status: 200, headers: ["Content-Length": "4", "x-oss-version-id": "v1"], data: Data()),
+                .download(staged, headers: ["x-oss-version-id": version])
+            ])
+            do {
+                _ = try await Self.client(transport: transport).downloadResumable(
+                    key: "key", to: destination, within: directory, expectedSize: 4, expectedVersionID: "v1")
+                #expect(version == "v1" && payload == "four")
+                #expect(try Data(contentsOf: destination) == Data("four".utf8))
+            } catch let error as OSSServiceError {
+                #expect(error.code == "RemoteObjectChanged")
+                #expect(version != "v1" || payload != "four")
+                #expect(!FileManager.default.fileExists(atPath: destination.path))
+            }
+            let requests = await transport.recordedRequests()
+            #expect(requests.last?.url?.query == "versionId=v1")
+        }
+    }
+
+    @Test func resumableDownloadPreservesAnUnapprovedEmptyFile() async throws {
+        let directory = try Self.temporaryDirectory(named: "empty-existing")
         defer { try? FileManager.default.removeItem(at: directory) }
         let destination = directory.appending(path: "membership.text")
         try Data().write(to: destination)
-        let bytes = Data("membership".utf8)
-        let checksum = CRC64XZ.checksum(bytes)
-        let transport = StubOSSTransport(steps: [
-            .response(
-                status: 200,
-                headers: [
-                    "Content-Length": "\(bytes.count)",
-                    "ETag": "v1",
-                    "x-oss-hash-crc64ecma": String(checksum)
-                ],
-                data: Data()
-            ),
-            .response(
-                status: 206,
-                headers: [
-                    "Content-Range": "bytes 0-\(bytes.count - 1)/\(bytes.count)",
-                    "ETag": "v1"
-                ],
-                data: bytes
-            )
-        ])
-
-        _ = try await Self.client(transport: transport).downloadResumable(
-            key: "membership.text",
-            to: destination,
-            within: directory,
-            expectedSize: Int64(bytes.count)
-        )
-
-        #expect(try Data(contentsOf: destination) == bytes)
+        let client = Self.client(transport: StubOSSTransport(steps: []))
+        do {
+            _ = try await client.downloadResumable(key: "membership.text", to: destination,
+                                                   within: directory, expectedSize: 10)
+            Issue.record("Expected local destination conflict")
+        } catch let error as OSSServiceError {
+            #expect(error.code == "LocalFileExists")
+        }
+        #expect(try Data(contentsOf: destination).isEmpty)
     }
 
     @Test func downloadWithoutServerCRCStillPublishesTheDestination() async throws {
@@ -2145,6 +2181,28 @@ struct OSSClientTests {
         #expect(requests.filter { $0.url?.query?.contains("partNumber=") == true }.count == 2)
         let complete = try #require(requests.first { $0.httpMethod == "POST" && $0.url?.query == "uploadId=copy-u1" })
         #expect(complete.value(forHTTPHeaderField: "x-oss-forbid-overwrite") == "true")
+    }
+
+    @Test func multipartCopySkipsDestinationCreatedWhilePartsWereCopying() async throws {
+        let transport = StubOSSTransport(steps: [
+            .response(status: 404, headers: [:], data: Data()),
+            .response(status: 200, headers: [:], data: Data("<InitiateMultipartUploadResult><UploadId>late</UploadId></InitiateMultipartUploadResult>".utf8)),
+            .response(status: 200, headers: ["ETag": "part1"], data: Data()),
+            .response(status: 200, headers: ["ETag": "part2"], data: Data()),
+            .response(status: 200, headers: ["ETag": "concurrent", "x-oss-version-id": "other-v1"], data: Data()),
+            .response(status: 204, headers: [:], data: Data())
+        ])
+        do {
+            _ = try await Self.client(transport: transport, versioningStatusOverride: .enabled).copyObject(
+                fromBucket: "source", sourceKey: "large", to: "archive/large", overwrite: false,
+                allowVersionedCreate: true, sourceSize: OSSClient.maximumSingleCopyBytes + 1)
+            Issue.record("Expected late destination conflict")
+        } catch let error as OSSServiceError {
+            #expect(error.code == "ObjectAlreadyExists")
+        }
+        let requests = await transport.recordedRequests()
+        #expect(requests.map(\.httpMethod) == ["HEAD", "POST", "PUT", "PUT", "HEAD", "DELETE"])
+        #expect(requests.last?.url?.query == "uploadId=late")
     }
 
     @Test func largeOverwriteCopyStopsWhenTheDestinationChangesBeforeComplete() async throws {
@@ -2664,6 +2722,47 @@ struct OSSClientTests {
         #expect(requests.last?.url?.query == "versionId=source-b-v1")
     }
 
+    @Test func listBucketsFollowsMarkersAndRejectsNonprogress() async throws {
+        func page(_ name: String, marker: String?) -> StubOSSTransport.Step {
+            let more = marker.map { "<NextMarker>\($0)</NextMarker>" } ?? ""
+            let xml = "<ListAllMyBucketsResult><Buckets><Bucket><Name>\(name)</Name></Bucket></Buckets>"
+                + "<IsTruncated>\(marker != nil)</IsTruncated>\(more)</ListAllMyBucketsResult>"
+            return .response(status: 200, headers: [:], data: Data(xml.utf8))
+        }
+        let transport = StubOSSTransport(steps: [page("a", marker: "a"), page("b", marker: nil)])
+        #expect(try await Self.client(transport: transport).listBuckets().map(\.name) == ["a", "b"])
+        #expect(await transport.recordedRequests().last?.url?.query == "marker=a")
+        let repeated = StubOSSTransport(steps: [page("a", marker: "a"), page("a", marker: "a")])
+        await #expect(throws: OSSServiceError.self) { try await Self.client(transport: repeated).listBuckets() }
+    }
+
+    @MainActor @Test func oversizedSVGThumbnailSkipsRawGET() async {
+        let transport = StubOSSTransport(steps: [])
+        let object = OSSObject(key: "huge.svg", size: 5_000_000, etag: "v1", lastModified: nil, storageClass: "")
+        let image = await ThumbnailCache().load(object: object, style: .grid, scope: "test",
+                                                client: Self.client(transport: transport))
+        #expect(image == nil)
+        #expect(await transport.recordedRequests().isEmpty)
+    }
+
+    @Test func liveTransportEnforcesLimitWithoutContentLength() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ThumbnailBodyProtocol.self]
+        let session = URLSessionOSSHTTPTransport.makeSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = Self.client(transport: URLSessionOSSHTTPTransport(session: session))
+        await #expect(throws: URLError(.dataLengthExceedsMaximum)) {
+            try await client.objectData(key: "preview", maximumBytes: 5)
+        }
+    }
+
+    @Test func boundedObjectReadRejectsOversizedResponse() async {
+        let transport = StubOSSTransport(steps: [.response(status: 200, headers: [:], data: Data(count: 6))])
+        await #expect(throws: URLError(.dataLengthExceedsMaximum)) {
+            try await Self.client(transport: transport).objectData(key: "photo.jpg", maximumBytes: 5)
+        }
+    }
+
     private static func client(
         transport: any OSSHTTPTransport,
         retryPolicy: OSSRetryPolicy = OSSRetryPolicy(maxAttempts: 1, jitter: { 0 }),
@@ -2776,6 +2875,21 @@ private final class DownloadCheckpointRecorder: @unchecked Sendable {
     func append(_ checkpoint: RangeDownloadCheckpoint?) {
         lock.withLock { storage.append(checkpoint) }
     }
+}
+
+private final class ThumbnailBodyProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(count: 3))
+        client?.urlProtocol(self, didLoad: Data(count: 3))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private actor StubOSSTransport: OSSHTTPTransport {

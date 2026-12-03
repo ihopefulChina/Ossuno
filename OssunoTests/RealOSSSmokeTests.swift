@@ -2,20 +2,17 @@ import Foundation
 import Testing
 @testable import Ossuno
 
-#if REAL_OSS_SMOKE
-private let realOSSSmokeEnabled = true
-#else
-private let realOSSSmokeEnabled = false
-#endif
-
 struct RealOSSSmokeTests {
-    private let prefix = "ossuno-v100-smoke/"
+    private let prefix = "ossuno-smoke/\(UUID().uuidString)/"
 
     @Test(.enabled(
-        if: realOSSSmokeEnabled,
-        "Requires the explicit REAL_OSS_SMOKE compilation condition and a locally saved Ossuno account"
+        if: ProcessInfo.processInfo.environment["REAL_OSS_SMOKE"] == "1",
+        "Requires an explicitly selected version-enabled OSS smoke bucket"
     ))
     func uploadListDownloadRenameAndCleanUp() async throws {
+        guard let bucketName = ProcessInfo.processInfo.environment["OSSUNO_SMOKE_BUCKET"], !bucketName.isEmpty else {
+            throw SmokeFailure.noBucket
+        }
         let accounts = AccountStore.load().accounts
         guard let account = accounts.first else { throw SmokeFailure.noSavedAccount }
         let credentials = try AccountStore.credentials(for: account)
@@ -26,15 +23,10 @@ struct RealOSSSmokeTests {
             bucket: nil
         )
         let buckets = try await service.listBuckets()
-        let preferredName = UserDefaults.standard.string(forKey: "nav.lastBucket")
-        guard let bucket = buckets.first(where: { $0.name == preferredName }) ?? buckets.first else {
-            throw SmokeFailure.noBucket
-        }
+        guard let bucket = buckets.first(where: { $0.name == bucketName }) else { throw SmokeFailure.noBucket }
         let client = service.scoped(to: bucket, account: account)
-
-        let initial = try await client.listAllObjects(prefix: prefix, includePlaceholders: true)
-        guard !initial.truncated else { throw SmokeFailure.incompleteListing }
-        guard initial.objects.isEmpty else { throw SmokeFailure.prefixNotEmpty }
+        guard try await client.bucketVersioningStatus() == .enabled else { throw SmokeFailure.versioningRequired }
+        guard try await client.versionsInSmallPrefix(prefix).isEmpty else { throw SmokeFailure.prefixNotEmpty }
 
         let smallKey = checkedKey("small.txt")
         let largeKey = checkedKey("multipart/large.bin")
@@ -58,14 +50,15 @@ struct RealOSSSmokeTests {
         try Data(repeating: 0xA5, count: Int(OSSClient.multipartThreshold + 257)).write(to: largeURL)
 
         do {
-            try await client.putData(key: smallKey, data: smallData, contentType: "text/plain", acl: .private)
+            try await client.putData(key: smallKey, data: smallData, contentType: "text/plain", acl: .private, allowVersionedCreate: true)
             try await client.putObject(
                 key: largeKey,
                 fileURL: largeURL,
                 contentType: "application/octet-stream",
-                acl: .private
+                acl: .private,
+                allowVersionedCreate: true
             )
-            try await client.putData(key: specialKey, data: specialData, contentType: "text/plain", acl: .private)
+            try await client.putData(key: specialKey, data: specialData, contentType: "text/plain", acl: .private, allowVersionedCreate: true)
 
             let listing = try await client.listAllObjects(prefix: prefix)
             guard !listing.truncated else { throw SmokeFailure.incompleteListing }
@@ -105,16 +98,10 @@ struct RealOSSSmokeTests {
             #expect(signedURL.scheme == "https")
             #expect(signedURL.path(percentEncoded: false).hasSuffix("/\(renamedKey)"))
         } catch {
-            await clean(client: client, keys: cleanupKeys)
-            let remaining = try? await client.listAllObjects(prefix: prefix, includePlaceholders: true)
-            guard remaining?.objects.isEmpty == true else { throw SmokeFailure.cleanupFailed }
+            try await clean(client: client, keys: cleanupKeys)
             throw error
         }
-
-        await clean(client: client, keys: cleanupKeys)
-        let final = try await client.listAllObjects(prefix: prefix, includePlaceholders: true)
-        guard !final.truncated else { throw SmokeFailure.incompleteListing }
-        #expect(final.objects.isEmpty)
+        try await clean(client: client, keys: cleanupKeys)
     }
 
     private func checkedKey(_ suffix: String) -> String {
@@ -123,10 +110,13 @@ struct RealOSSSmokeTests {
         return key
     }
 
-    private func clean(client: OSSClient, keys: [String]) async {
-        for key in keys where key.hasPrefix(prefix) && key != prefix {
-            _ = try? await client.deleteObject(key: key)
+    private func clean(client: OSSClient, keys: [String]) async throws {
+        let versions = try await client.versionsInSmallPrefix(prefix)
+        guard versions.allSatisfy({ keys.contains($0.key) }) else { throw SmokeFailure.cleanupFailed(prefix) }
+        for (key, versionID) in versions {
+            _ = try await client.deleteObject(key: key, versionID: versionID)
         }
+        guard try await client.versionsInSmallPrefix(prefix).isEmpty else { throw SmokeFailure.cleanupFailed(prefix) }
     }
 }
 
@@ -135,15 +125,17 @@ private enum SmokeFailure: LocalizedError {
     case noBucket
     case prefixNotEmpty
     case incompleteListing
-    case cleanupFailed
+    case versioningRequired
+    case cleanupFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .noSavedAccount: "没有找到本机已保存的 Ossuno 账号"
-        case .noBucket: "账号下没有可用于冒烟测试的 Bucket"
+        case .noBucket: "请指定当前测试账号可访问的 OSSUNO_SMOKE_BUCKET"
         case .prefixNotEmpty: "冒烟测试前缀不是空的，已拒绝写入"
         case .incompleteListing: "冒烟测试前缀列表不完整，已停止"
-        case .cleanupFailed: "冒烟测试清理失败，前缀仍有对象"
+        case .versioningRequired: "冒烟测试要求目标 Bucket 已开启版本控制"
+        case .cleanupFailed(let prefix): "请检查冒烟测试前缀 \(prefix) 的对象版本"
         }
     }
 }

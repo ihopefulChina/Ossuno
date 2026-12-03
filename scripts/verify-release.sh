@@ -97,7 +97,7 @@ else
         || fail "Developer ID Application authority is missing"
     print -r -- "$signature_details" | grep -Fq "TeamIdentifier=$expected_team" \
         || fail "TeamIdentifier does not match OSSUNO_DEVELOPMENT_TEAM"
-    print -r -- "$signature_details" | grep -Eq '^flags=.*runtime' \
+    print -r -- "$signature_details" | grep -Eq '^CodeDirectory .* flags=[^ ]*[(,]runtime[,)]' \
         || fail "Hardened Runtime flag is missing"
     print -r -- "$signature_details" | grep -Eq '^Timestamp=.+' \
         || fail "secure timestamp is missing"

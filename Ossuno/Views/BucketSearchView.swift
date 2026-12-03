@@ -16,7 +16,7 @@ struct BucketSearchView: View {
                         .font(.callout)
                         .foregroundStyle(.tertiary)
                         .lineLimit(2)
-                    Button("再试一次") { Task { await modelRef.runBucketSearch() } }
+                    Button("再试一次") { Task { await modelRef.runBucketSearch(forceRefresh: true) } }
                         .buttonStyle(.borderless)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -111,7 +111,7 @@ struct BucketSearchView: View {
             Button("取消选择") { modelRef.clearVisibleSelection() }
         }
         Divider()
-        Button("再试一次") { Task { await modelRef.runBucketSearch() } }
+        Button("再试一次") { Task { await modelRef.runBucketSearch(forceRefresh: true) } }
     }
 
     private func location(_ modelRef: AppModel, of object: OSSObject) -> String {

@@ -6,6 +6,20 @@ struct BucketSearchTests {
     private let accountID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    @MainActor @Test func forcedRefreshReplacesAnExistingSnapshot() async {
+        let query = BucketSearchQuery(accountID: accountID, bucketName: "one", text: "", filter: .all)
+        let controller = BucketSearchController()
+        let old = object(key: "old.txt")
+        await controller.search(query: query) { _ in
+            ObjectListing(folders: [], objects: [old], isTruncated: false, nextToken: nil)
+        }
+        await controller.search(query: query, forceRefresh: true) { _ in
+            ObjectListing(folders: [], objects: [], isTruncated: false, nextToken: nil)
+        }
+        #expect(controller.results.isEmpty)
+        #expect(controller.snapshot?.objects.isEmpty == true)
+    }
+
     @Test func queryMatchesTheFullKeyCaseInsensitivelyAndAppliesFilters() {
         let query = BucketSearchQuery(
             accountID: accountID,

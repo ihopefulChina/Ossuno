@@ -40,8 +40,10 @@ struct ObjectPropertiesDraft: Equatable, Sendable {
         for value in [contentType, cacheControl, contentDisposition] where Self.hasNewline(value) {
             errors.append("HTTP 属性不能包含换行")
         }
-        errors.append(contentsOf: Self.validate(rows: metadata, name: "元数据", maximum: nil))
-        errors.append(contentsOf: Self.validate(rows: tags, name: "标签", maximum: 10))
+        errors.append(contentsOf: Self.validateMetadata(metadata))
+        if tags.count > 10 { errors.append("最多可添加 10 个标签") }
+        if Set(tags.map(\.key)).count != tags.count { errors.append("标签键不能重复") }
+        if !objectTags.allSatisfy(\.isValidForOSS) { errors.append("标签键或值的字符或长度无效") }
         return Array(Set(errors)).sorted()
     }
 
@@ -63,24 +65,19 @@ struct ObjectPropertiesDraft: Equatable, Sendable {
     var objectTags: [OSSObjectTag] {
         tags.map {
             OSSObjectTag(
-                key: $0.key.trimmingCharacters(in: .whitespacesAndNewlines),
+                key: $0.key,
                 value: $0.value
             )
         }
     }
 
-    private static func validate(
-        rows: [EditableProperty],
-        name: String,
-        maximum: Int?
-    ) -> [String] {
+    private static func validateMetadata(_ rows: [EditableProperty]) -> [String] {
         var errors: [String] = []
-        if let maximum, rows.count > maximum { errors.append("最多可添加 \(maximum) 个\(name)") }
         let keys = rows.map { $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        if keys.contains(where: \.isEmpty) { errors.append("\(name)键不能为空") }
-        if Set(keys).count != keys.count { errors.append("\(name)键不能重复") }
+        if keys.contains(where: \.isEmpty) { errors.append("元数据键不能为空") }
+        if Set(keys).count != keys.count { errors.append("元数据键不能重复") }
         if rows.contains(where: { hasNewline($0.key) || hasNewline($0.value) }) {
-            errors.append("\(name)不能包含换行")
+            errors.append("元数据不能包含换行")
         }
         return errors
     }

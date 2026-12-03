@@ -230,10 +230,10 @@ enum CloudObjectOperation {
         return destination
     }
 
-    static func validate(_ mappings: [CloudObjectMapping]) throws {
+    static func validate(_ mappings: [CloudObjectMapping], sameBucket: Bool = true) throws {
         var destinations = Set<String>()
         for mapping in mappings {
-            guard mapping.sourceKey != mapping.destinationKey else {
+            guard !sameBucket || mapping.sourceKey != mapping.destinationKey else {
                 throw CloudObjectOperationError.unchangedDestination(mapping.sourceKey)
             }
             guard destinations.insert(mapping.destinationKey).inserted else {

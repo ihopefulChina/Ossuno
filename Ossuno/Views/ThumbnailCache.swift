@@ -49,8 +49,7 @@ final class ThumbnailCache {
         let key = object.key
         let queries = ImageKind.imgProcessable(key: key) ? style.queries(for: key) : []
         let maxPixel = style.maxPixel
-        let allowOriginal = !ImageKind.imgProcessable(key: key)
-            || object.size <= Int64(Self.originalPreviewBytes)
+        let allowOriginal = object.size <= Int64(Self.originalPreviewBytes)
         await waitForSlot()
         defer { finishSlot() }
         if Task.isCancelled { return nil }
@@ -58,8 +57,7 @@ final class ThumbnailCache {
         var loadedImage: NSImage?
         for process in queries {
             if Task.isCancelled { return nil }
-            if let data = try? await client.objectData(key: key, process: process),
-               data.count <= Self.originalPreviewBytes,
+            if let data = try? await client.objectData(key: key, process: process, maximumBytes: Self.originalPreviewBytes),
                let image = ImagePreviewDecoder.decode(data, maxPixel: maxPixel) {
                 loadedImage = image
                 break
@@ -68,8 +66,7 @@ final class ThumbnailCache {
         if loadedImage == nil,
            allowOriginal,
            !Task.isCancelled,
-           let data = try? await client.objectData(key: key),
-           data.count <= Self.originalPreviewBytes {
+           let data = try? await client.objectData(key: key, maximumBytes: Self.originalPreviewBytes) {
             loadedImage = ImagePreviewDecoder.decode(data, maxPixel: maxPixel)
         }
         return loadedImage

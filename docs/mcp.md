@@ -123,6 +123,8 @@ npx ossuno-mcp uninstall                # 移除注册
 }
 ```
 
+从 ossuno-mcp 1.0.5 起，安装和卸载支持 Codex 配置中的点分键与内联表。更新已有配置时会保留其他服务器的参数，包括使用 CRLF 换行并带注释的多行数组。
+
 Codex 的 TOML 格式写法：
 
 ```toml

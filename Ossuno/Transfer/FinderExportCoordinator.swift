@@ -16,7 +16,8 @@ struct FinderExportPlan: Equatable, Sendable {
     static func make(
         payload: CloudDragPayload,
         objects: [OSSObject],
-        folderListings: [String: [OSSObject]]
+        folderListings: [String: [OSSObject]],
+        volumeAt root: URL = FileManager.default.temporaryDirectory
     ) throws -> FinderExportPlan {
         let selectionCount = payload.objectKeys.count + payload.folderPrefixes.count
         guard selectionCount > 0 else { throw FinderExportError.emptySelection }
@@ -28,7 +29,20 @@ struct FinderExportPlan: Equatable, Sendable {
         for object in objects {
             objectMap[object.key] = object
         }
-        var reservedNames = Set<String>()
+        let paths = LocalDownloadPaths(volumeAt: root)
+        let selected = payload.objectKeys + payload.folderPrefixes
+        let originalNames = Set(selected.compactMap { try? safeLeaf(PathTemplate.lastComponent($0)) }.map(paths.identity))
+        var assignedNames = Set<String>()
+        func assignName(for leaf: String, directory: Bool) -> String {
+            let seed = directory ? leaf + "/" : leaf
+            let unique = TransferConflictPlanner.availableKey(for: seed, existing: [], isOccupied: { candidate in
+                let name = paths.identity(PathTemplate.lastComponent(candidate))
+                return assignedNames.contains(name) || (candidate != seed && originalNames.contains(name))
+            })
+            let name = PathTemplate.lastComponent(unique)
+            assignedNames.insert(paths.identity(name))
+            return name
+        }
         var entries: [FinderExportEntry] = []
 
         for key in payload.objectKeys {
@@ -36,7 +50,7 @@ struct FinderExportPlan: Equatable, Sendable {
                 throw FinderExportError.missingObject(key)
             }
             let leaf = try safeLeaf(PathTemplate.lastComponent(key))
-            let exportName = uniqueName(leaf, reserved: &reservedNames, isFolder: false)
+            let exportName = assignName(for: leaf, directory: false)
             let relativePath = wrapsSelection ? "\(rootName)/\(exportName)" : exportName
             try validatePath(relativePath)
             entries.append(
@@ -53,7 +67,7 @@ struct FinderExportPlan: Equatable, Sendable {
                 throw FinderExportError.invalidFolderPrefix(prefix)
             }
             let folderName = try safeLeaf(PathTemplate.lastComponent(String(prefix.dropLast())))
-            let exportName = uniqueName(folderName, reserved: &reservedNames, isFolder: true)
+            let exportName = assignName(for: folderName, directory: true)
             let folderRoot = wrapsSelection ? "\(rootName)/\(exportName)" : exportName
             try validatePath(folderRoot)
             guard let listing = folderListings[prefix] else {
@@ -76,6 +90,10 @@ struct FinderExportPlan: Equatable, Sendable {
             }
         }
 
+        let resolutions = paths.keepBoth(keys: entries.map(\.relativePath))
+        for (index, resolution) in resolutions.enumerated() {
+            if case .renamed(let path) = resolution { entries[index].relativePath = path }
+        }
         let finalRoot: String
         if wrapsSelection {
             finalRoot = rootName
@@ -112,28 +130,6 @@ struct FinderExportPlan: Equatable, Sendable {
         return try safeLeaf(PathTemplate.lastComponent(String(prefix.dropLast())))
     }
 
-    private static func uniqueName(
-        _ name: String,
-        reserved: inout Set<String>,
-        isFolder: Bool
-    ) -> String {
-        // APFS cannot host a file and a directory with the same leaf name.
-        // Reserve both spellings so `photo` and `photo/` cannot collide.
-        var occupied = reserved
-        if reserved.contains(name) { occupied.insert(name + "/") }
-        if reserved.contains(name + "/") { occupied.insert(name) }
-        let seed = isFolder ? name + "/" : name
-        let uniqueKey = TransferConflictPlanner.availableKey(for: seed, existing: occupied)
-        if uniqueKey.hasSuffix("/") {
-            let leaf = String(uniqueKey.dropLast())
-            reserved.insert(uniqueKey)
-            reserved.insert(leaf)
-            return leaf
-        }
-        reserved.insert(uniqueKey)
-        reserved.insert(uniqueKey + "/")
-        return uniqueKey
-    }
 }
 
 enum FinderExportError: LocalizedError, Equatable, Sendable {
@@ -252,7 +248,8 @@ enum FinderExportCoordinator {
             let plan = try FinderExportPlan.make(
                 payload: payload,
                 objects: objects,
-                folderListings: folderListings
+                folderListings: folderListings,
+                volumeAt: exportDirectory
             )
             let exportedRoot = try FileSafety.destination(
                 root: exportDirectory,

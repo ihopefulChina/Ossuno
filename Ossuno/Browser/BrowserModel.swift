@@ -56,14 +56,11 @@ final class BrowserModel {
     var prefix = "" {
         didSet {
             guard prefix != oldValue else { return }
-            transientlyRevealedKey = nil
-            searchText = ""
-            isListingTruncated = false
-            clearSelection()
+            clearListing()
         }
     }
-    var folders: [OSSFolder] = []
-    var objects: [OSSObject] = []
+    var folders: [OSSFolder] = [] { didSet { listingRevision &+= 1 } }
+    var objects: [OSSObject] = [] { didSet { listingRevision &+= 1 } }
     private(set) var selectedKeys: Set<String> = [] {
         didSet {
             selectionEpoch += 1
@@ -78,14 +75,21 @@ final class BrowserModel {
     private(set) var renameSession: BrowserRenameSession?
     var viewMode: BrowserViewMode = .grid
     var sortField: BrowserSortField {
-        didSet { defaults.set(sortField.rawValue, forKey: Keys.sortField) }
+        didSet {
+            listingRevision &+= 1
+            defaults.set(sortField.rawValue, forKey: Keys.sortField)
+        }
     }
     var sortDirection: BrowserSortDirection {
-        didSet { defaults.set(sortDirection.rawValue, forKey: Keys.sortDirection) }
+        didSet {
+            listingRevision &+= 1
+            defaults.set(sortDirection.rawValue, forKey: Keys.sortDirection)
+        }
     }
     var searchText = "" {
         didSet {
             guard searchText != oldValue else { return }
+            listingRevision &+= 1
             transientlyRevealedKey = nil
             reconcileVisibleState()
         }
@@ -115,6 +119,7 @@ final class BrowserModel {
     var imagesOnly = false {
         didSet {
             guard imagesOnly != oldValue else { return }
+            listingRevision &+= 1
             transientlyRevealedKey = nil
             reconcileVisibleState()
         }
@@ -122,7 +127,7 @@ final class BrowserModel {
     /// A search result outside the optional material filter remains visible in
     /// its containing folder long enough to be located and acted on. This is a
     /// session-only exception and never changes the persisted filter setting.
-    private(set) var transientlyRevealedKey: String?
+    private(set) var transientlyRevealedKey: String? { didSet { listingRevision &+= 1 } }
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
 
@@ -134,18 +139,34 @@ final class BrowserModel {
             .flatMap(BrowserSortDirection.init(rawValue:)) ?? .ascending
     }
 
-    var visibleFolders: [OSSFolder] {
-        filtered(folders, name: \.name).sorted { lhs, rhs in
-            ordered(lhs.name.localizedStandardCompare(rhs.name))
-        }
+    private struct VisibleListing {
+        var folders: [OSSFolder]
+        var objects: [OSSObject]
+        var keys: [String]
+        var keySet: Set<String>
     }
 
-    var visibleObjects: [OSSObject] {
+    private var listingRevision: UInt64 = 0
+    @ObservationIgnored private var cachedListing: (revision: UInt64, listing: VisibleListing)?
+
+    private var visibleListing: VisibleListing {
+        let revision = listingRevision
+        if let cachedListing, cachedListing.revision == revision { return cachedListing.listing }
+        let sortedFolders = filtered(folders, name: \.name).sorted { lhs, rhs in
+            ordered(lhs.name.localizedStandardCompare(rhs.name))
+        }
         let source = imagesOnly
             ? objects.filter { $0.isSupported || $0.key == transientlyRevealedKey }
             : objects
-        return filtered(source, name: \.name).sorted(by: objectsAreOrdered)
+        let sortedObjects = filtered(source, name: \.name).sorted(by: objectsAreOrdered)
+        let keys = sortedFolders.map(\.prefix) + sortedObjects.map(\.key)
+        let listing = VisibleListing(folders: sortedFolders, objects: sortedObjects, keys: keys, keySet: Set(keys))
+        cachedListing = (revision, listing)
+        return listing
     }
+
+    var visibleFolders: [OSSFolder] { visibleListing.folders }
+    var visibleObjects: [OSSObject] { visibleListing.objects }
 
     var selectedObjects: [OSSObject] {
         visibleObjects.filter { selectedKeys.contains($0.key) }
@@ -156,11 +177,11 @@ final class BrowserModel {
     }
 
     var visibleKeys: Set<String> {
-        Set(visibleFolders.map(\.prefix)).union(visibleObjects.map(\.key))
+        visibleListing.keySet
     }
 
     var orderedVisibleKeys: [String] {
-        visibleFolders.map(\.prefix) + visibleObjects.map(\.key)
+        visibleListing.keys
     }
 
     var actionableSelectionKeys: Set<String> {
@@ -310,15 +331,21 @@ final class BrowserModel {
         renameSession = nil
     }
 
-    func reset() {
-        transientlyRevealedKey = nil
-        prefix = ""
+    func clearListing() {
         folders = []
         objects = []
+        transientlyRevealedKey = nil
+        searchText = ""
+        lastRefresh = nil
+        dropTargets = []
         isListingTruncated = false
         clearSelection()
         errorMessage = nil
         isLoading = false
+    }
+
+    func reset() {
+        if prefix.isEmpty { clearListing() } else { prefix = "" }
         backStack = []
         forwardStack = []
     }

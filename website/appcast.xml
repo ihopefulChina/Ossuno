@@ -3,121 +3,85 @@
     <channel>
         <title>Ossuno</title>
         <item>
-            <title>1.0.10</title>
-            <pubDate>Fri, 25 Sep 2026 14:02:25 +0800</pubDate>
-            <link>https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.10</link>
+            <title>1.0.11</title>
+            <pubDate>Thu, 03 Dec 2026 13:49:54 +0800</pubDate>
+            <link>https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.11</link>
             <sparkle:informationalUpdate>
                 <sparkle:belowVersion>12</sparkle:belowVersion>
             </sparkle:informationalUpdate>
-            <sparkle:version>23</sparkle:version>
-            <sparkle:shortVersionString>1.0.10</sparkle:shortVersionString>
+            <sparkle:version>25</sparkle:version>
+            <sparkle:shortVersionString>1.0.11</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# Ossuno 1.0.10
+            <description sparkle:format="markdown"><![CDATA[# Ossuno 1.0.11
 
-1.0.10 让应用图标跟上系统的深色、透明和色调外观，并补上超过 5 GiB 复制时的覆盖保护。
+这次更新修复了跨 Bucket 移动、多窗口上传和访达导出时的同名冲突，也让照片导入遇到网络错误后可以继续重试。
 
-## 下载 Ossuno 1.0.10
+## 文件传输与浏览
 
-- [Apple Silicon 版（M 系列芯片）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-arm64.dmg)
-- [Intel 版（x86_64）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-x86_64.dmg)
+- 跨 Bucket 复制、移动和分片复制会在写入前重查目标。选择「跳过」时，最终检查中发现的同名对象会保留。移动只删除已成功复制的源版本，并显示实际移动与跳过的数量。
+- 多个窗口同时上传并选择「保留两者」时，会获得不同的文件名。重试会等待正在写入同一目标的任务结束，其他文件可以继续上传。
+- 覆盖已有对象需要目标 Bucket 启用版本控制，并返回该对象的精确版本号。缺少版本号时，仍可选择保留两者或跳过。
+- 照片导入的目标预检失败后，传输中心会保留照片供重试。整文件下载也能处理已固定版本但响应省略 ETag 的对象。
+- 下载或拖到访达时，会按目标磁盘的大小写规则分配名称。遇到文件与目录重名时，目录的子项会一起保留。
+- 切换 Bucket 或打开失效收藏时会清除旧列表和选中项。大目录浏览复用过滤和排序结果，减少重复计算。
 
-两个安装包都需要 macOS 15 或更高版本。不确定芯片类型时，可在苹果菜单的「关于本机」中查看“芯片”或“处理器”。
+启用版本控制时，外部客户端仍可在最后一次目标检查与复制请求之间写入同名对象。
 
-## 重要：从旧版手动升级
+## 下载与升级
 
-**从 1.0.4 或更早版本升级到 1.0.5 或更高版本必须手动下载并安装。**
+- [Apple Silicon 版（构建 25）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-arm64.dmg)
+- [Intel 版（构建 24）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-x86_64.dmg)
 
-1.0.5 将 Bundle ID 从 `studio.ossuno.oss` 更正为 `app.ihopeful.Ossuno`。Sparkle 不能用不同 Bundle ID 的新应用直接替换旧应用，因此旧版上的更新检查只会显示迁移说明并引导打开下载页，不会执行自动替换。1.0.10 继续使用 `app.ihopeful.Ossuno`；已安装 1.0.5、1.0.6、1.0.7、1.0.8 或 1.0.9 的用户可通过「Ossuno → 检查更新…」升级。
+两个安装包均需要 macOS 15 或更高版本。已安装 1.0.5 至 1.0.10 的用户可从「Ossuno → 检查更新…」升级。
 
-1. 退出正在运行的旧版 Ossuno。
-2. 下载与 Mac 芯片匹配的 1.0.10 DMG。
-3. 打开 DMG，将 Ossuno 拖入「应用程序」，并在 Finder 询问时确认替换旧副本。
-4. 首次启动 1.0.10，按下方步骤处理 Gatekeeper 提示。
+从 1.0.4 或更早版本升级时，请先退出旧版，再下载对应芯片的 DMG，将 Ossuno 拖入「应用程序」并确认替换。1.0.5 起 Bundle ID 由 `studio.ossuno.oss` 迁移为 `app.ihopeful.Ossuno`，首次打开时 macOS 可能再次请求钥匙串和通知权限。
 
-1.0.5 起会迁移旧应用的偏好与账号显示配置，并继续查找原服务名下的钥匙串凭证。由于应用身份已变更，macOS 可能会要求你允许 1.0.10 访问这些钥匙串项目；允许后无需重新输入 AccessKey。通知权限也可能针对新 Bundle ID 再次弹出授权请求。完成迁移后，后续使用 `app.ihopeful.Ossuno` 的版本可恢复正常的应用内更新流程。
+## 首次打开
 
-## 改进
-
-- 应用图标支持 macOS 的深色、透明和色调外观。深色外观使用纯黑背景，文件夹和托盘保持原样。
-- 官网在系统暗色模式下改用同一套纯黑图标，不再继续显示亮蓝图标。
-- 超过 5 GiB 的同 Bucket 复制、移动和重命名会在分片提交前再次核对目标；禁止覆盖时，Complete 请求也带上 `x-oss-forbid-overwrite`。
-- Apple Silicon 与 Intel 发布构建号分别更新为 23 和 22。
-
-## 系统要求
-
-- Apple Silicon 或 Intel Mac
-- macOS 15 或更高版本
-
-## 分发方式与首次打开
-
-两个 DMG 均采用 ad-hoc 代码签名（没有开发者身份），不是 Developer ID 签名，且未经 Apple 公证。因此 macOS 无法验证开发者或确认安装包已经过 Apple 恶意软件检查，首次打开通常会触发 Gatekeeper。
-
-1. 双击 Ossuno 尝试打开一次。
-2. 若 macOS 阻止运行，打开「系统设置 → 隐私与安全」，滚动到“安全性”，点击「仍要打开」。
-3. 在再次出现的警告中点击「打开」；系统可能要求密码或 Touch ID。以后可正常双击打开。
-
-仅在确认安装包来自本仓库的 GitHub Releases 时放行。详细背景见 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
+两个安装包均采用 ad-hoc 代码签名，不是 Developer ID 签名，未经 Apple 公证。若 macOS 首次打开时拦截应用，请先确认安装包来自本仓库的 GitHub Releases，再到「系统设置 → 隐私与安全」选择「仍要打开」。[Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)
 ]]></description>
-            <enclosure url="https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-arm64.dmg" length="4940732" type="application/octet-stream" sparkle:edSignature="k5Z1IwI78IO76sveu9yg/+keMsdrCxxwaCifnQXokfXo4E4X0ZicwkK7XKEuIjwmVm1cEyT60+nufDZZ6OiJBg=="/>
+            <enclosure url="https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-arm64.dmg" length="4976531" type="application/octet-stream" sparkle:edSignature="IrBzLO9a3j6Is1AUitd9Ij8UHeUIewfos6N9v4qM5WZ9BNr6/+mJikPN3aE00XT1Y9LDuC2N20sGv8BZCzkCBw=="/>
         </item>
         <item>
-            <title>1.0.10</title>
-            <pubDate>Fri, 25 Sep 2026 14:01:17 +0800</pubDate>
-            <link>https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.10</link>
+            <title>1.0.11</title>
+            <pubDate>Thu, 03 Dec 2026 13:48:45 +0800</pubDate>
+            <link>https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.11</link>
             <sparkle:informationalUpdate>
                 <sparkle:belowVersion>12</sparkle:belowVersion>
             </sparkle:informationalUpdate>
-            <sparkle:version>22</sparkle:version>
-            <sparkle:shortVersionString>1.0.10</sparkle:shortVersionString>
+            <sparkle:version>24</sparkle:version>
+            <sparkle:shortVersionString>1.0.11</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Ossuno 1.0.10
+            <description sparkle:format="markdown"><![CDATA[# Ossuno 1.0.11
 
-1.0.10 让应用图标跟上系统的深色、透明和色调外观，并补上超过 5 GiB 复制时的覆盖保护。
+这次更新修复了跨 Bucket 移动、多窗口上传和访达导出时的同名冲突，也让照片导入遇到网络错误后可以继续重试。
 
-## 下载 Ossuno 1.0.10
+## 文件传输与浏览
 
-- [Apple Silicon 版（M 系列芯片）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-arm64.dmg)
-- [Intel 版（x86_64）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-x86_64.dmg)
+- 跨 Bucket 复制、移动和分片复制会在写入前重查目标。选择「跳过」时，最终检查中发现的同名对象会保留。移动只删除已成功复制的源版本，并显示实际移动与跳过的数量。
+- 多个窗口同时上传并选择「保留两者」时，会获得不同的文件名。重试会等待正在写入同一目标的任务结束，其他文件可以继续上传。
+- 覆盖已有对象需要目标 Bucket 启用版本控制，并返回该对象的精确版本号。缺少版本号时，仍可选择保留两者或跳过。
+- 照片导入的目标预检失败后，传输中心会保留照片供重试。整文件下载也能处理已固定版本但响应省略 ETag 的对象。
+- 下载或拖到访达时，会按目标磁盘的大小写规则分配名称。遇到文件与目录重名时，目录的子项会一起保留。
+- 切换 Bucket 或打开失效收藏时会清除旧列表和选中项。大目录浏览复用过滤和排序结果，减少重复计算。
 
-两个安装包都需要 macOS 15 或更高版本。不确定芯片类型时，可在苹果菜单的「关于本机」中查看“芯片”或“处理器”。
+启用版本控制时，外部客户端仍可在最后一次目标检查与复制请求之间写入同名对象。
 
-## 重要：从旧版手动升级
+## 下载与升级
 
-**从 1.0.4 或更早版本升级到 1.0.5 或更高版本必须手动下载并安装。**
+- [Apple Silicon 版（构建 25）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-arm64.dmg)
+- [Intel 版（构建 24）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-x86_64.dmg)
 
-1.0.5 将 Bundle ID 从 `studio.ossuno.oss` 更正为 `app.ihopeful.Ossuno`。Sparkle 不能用不同 Bundle ID 的新应用直接替换旧应用，因此旧版上的更新检查只会显示迁移说明并引导打开下载页，不会执行自动替换。1.0.10 继续使用 `app.ihopeful.Ossuno`；已安装 1.0.5、1.0.6、1.0.7、1.0.8 或 1.0.9 的用户可通过「Ossuno → 检查更新…」升级。
+两个安装包均需要 macOS 15 或更高版本。已安装 1.0.5 至 1.0.10 的用户可从「Ossuno → 检查更新…」升级。
 
-1. 退出正在运行的旧版 Ossuno。
-2. 下载与 Mac 芯片匹配的 1.0.10 DMG。
-3. 打开 DMG，将 Ossuno 拖入「应用程序」，并在 Finder 询问时确认替换旧副本。
-4. 首次启动 1.0.10，按下方步骤处理 Gatekeeper 提示。
+从 1.0.4 或更早版本升级时，请先退出旧版，再下载对应芯片的 DMG，将 Ossuno 拖入「应用程序」并确认替换。1.0.5 起 Bundle ID 由 `studio.ossuno.oss` 迁移为 `app.ihopeful.Ossuno`，首次打开时 macOS 可能再次请求钥匙串和通知权限。
 
-1.0.5 起会迁移旧应用的偏好与账号显示配置，并继续查找原服务名下的钥匙串凭证。由于应用身份已变更，macOS 可能会要求你允许 1.0.10 访问这些钥匙串项目；允许后无需重新输入 AccessKey。通知权限也可能针对新 Bundle ID 再次弹出授权请求。完成迁移后，后续使用 `app.ihopeful.Ossuno` 的版本可恢复正常的应用内更新流程。
+## 首次打开
 
-## 改进
-
-- 应用图标支持 macOS 的深色、透明和色调外观。深色外观使用纯黑背景，文件夹和托盘保持原样。
-- 官网在系统暗色模式下改用同一套纯黑图标，不再继续显示亮蓝图标。
-- 超过 5 GiB 的同 Bucket 复制、移动和重命名会在分片提交前再次核对目标；禁止覆盖时，Complete 请求也带上 `x-oss-forbid-overwrite`。
-- Apple Silicon 与 Intel 发布构建号分别更新为 23 和 22。
-
-## 系统要求
-
-- Apple Silicon 或 Intel Mac
-- macOS 15 或更高版本
-
-## 分发方式与首次打开
-
-两个 DMG 均采用 ad-hoc 代码签名（没有开发者身份），不是 Developer ID 签名，且未经 Apple 公证。因此 macOS 无法验证开发者或确认安装包已经过 Apple 恶意软件检查，首次打开通常会触发 Gatekeeper。
-
-1. 双击 Ossuno 尝试打开一次。
-2. 若 macOS 阻止运行，打开「系统设置 → 隐私与安全」，滚动到“安全性”，点击「仍要打开」。
-3. 在再次出现的警告中点击「打开」；系统可能要求密码或 Touch ID。以后可正常双击打开。
-
-仅在确认安装包来自本仓库的 GitHub Releases 时放行。详细背景见 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
+两个安装包均采用 ad-hoc 代码签名，不是 Developer ID 签名，未经 Apple 公证。若 macOS 首次打开时拦截应用，请先确认安装包来自本仓库的 GitHub Releases，再到「系统设置 → 隐私与安全」选择「仍要打开」。[Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)
 ]]></description>
-            <enclosure url="https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-x86_64.dmg" length="5178877" type="application/octet-stream" sparkle:edSignature="iP6EPcpq01wSK1KkjcU6qRLYmA86VaburQYjYsN8NYCljiewrsOcRRVvgtBgwLRMUmA3O4HhRJcRz2fgElPQCA=="/>
+            <enclosure url="https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-x86_64.dmg" length="5223019" type="application/octet-stream" sparkle:edSignature="DRk8v8PFvQ9DDQprc6Z9bNysWNwbk6m+1dlcx8oeLQHAU9F8k8Jozpb1YD2FaCv7yBPWVYIQcglRihiCDrPACA=="/>
         </item>
     </channel>
 </rss>

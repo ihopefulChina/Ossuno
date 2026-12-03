@@ -68,6 +68,27 @@ struct FinderExportTests {
         #expect(plan.entries.map(\.relativePath) == ["Ossuno 下载/hero.png", "Ossuno 下载/hero 2.png"])
     }
 
+    @Test func caseAliasesAndNestedFileDirectoryConflictsExportDistinctFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keys = ["a.jpg", "A.jpg", "a 2.jpg"]
+        let nested = ["art/a", "art/A/b", "art/A/B", "art/a/c"].map { Self.object($0) }
+        let plan = try FinderExportPlan.make(payload: Self.payload(objects: keys, folders: ["art/"]),
+                                             objects: keys.map { Self.object($0) }, folderListings: ["art/": nested],
+                                             volumeAt: root)
+        #expect(plan.entries.count == keys.count + nested.count)
+        #expect(plan.entries.first { $0.objectKey == "a 2.jpg" }?.relativePath == "Ossuno 下载/a 2.jpg")
+        for entry in plan.entries {
+            let url = try FileSafety.destination(root: root, relativePath: entry.relativePath)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(entry.objectKey.utf8).write(to: url, options: .withoutOverwriting)
+        }
+        for entry in plan.entries {
+            #expect(try Data(contentsOf: root.appending(path: entry.relativePath)) == Data(entry.objectKey.utf8))
+        }
+    }
+
     @Test func folderTraversalKeysAreRejected() {
         let payload = Self.payload(folders: ["safe/"])
 

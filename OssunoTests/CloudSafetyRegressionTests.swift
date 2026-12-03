@@ -4,6 +4,39 @@ import Testing
 
 @MainActor
 struct CloudSafetyRegressionTests {
+    @Test func lateDestinationIsSkippedWithoutDeletingItsSource() async throws {
+        for relay in [false, true] {
+            let source = Self.account(name: "Source")
+            let destination = relay ? Self.account(name: "Destination") : source
+            let src = Self.bucket(name: "source-bucket")
+            let dest = Self.bucket(name: "destination-bucket")
+            let stub = CrossBucketSafetyTransport(scenario: .relayWithExactStagingVersion,
+                                                  sourceBucket: src.name, destinationBucket: dest.name)
+            let model = Self.model(accounts: relay ? [source, destination] : [source], selectedAccount: destination,
+                                   buckets: [src, dest], selectedBucket: dest, transport: stub)
+            let payload = CloudDragPayload(accountID: source.id, bucketName: src.name, sourceRegionID: src.regionID,
+                                           objectKeys: ["first-long.txt", "second.txt"], folderPrefixes: [])
+            _ = await model.organizeCloud(payload, to: "archive/", mode: .move, conflictPolicy: .skip)
+            let plan = try #require(model.crossBucketPreflight)
+            #expect(plan.plan.method == (relay ? .relay : .serverSide))
+            #expect(plan.existingDestinations.isEmpty)
+            await stub.createConflictingTarget()
+            model.confirmCrossBucketOperation()
+            try await Self.waitForCrossOperation(model)
+            let requests = await stub.recordedRequests()
+            let copied = requests.filter { $0.httpMethod == "PUT" && $0.decodedPath.hasPrefix("/archive/") }
+            let deleted = requests.filter { $0.httpMethod == "DELETE" && $0.url?.host?.hasPrefix(src.name + ".") == true }
+            #expect(copied.map(\.decodedPath) == ["/archive/second.txt"])
+            #expect(deleted.map(\.decodedPath) == ["/second.txt"])
+            if relay {
+                let cleanups = requests.filter { $0.httpMethod == "DELETE" && $0.decodedPath.hasPrefix("/.ossuno-staging/") }
+                #expect(cleanups.count == 2)
+                #expect(cleanups.allSatisfy { $0.queryValue(named: "versionId") == "staging-v1" })
+            }
+            #expect(model.banner?.text == "已移动 1 个对象，已跳过 1 个同名对象")
+        }
+    }
+
     @Test func enabledBackupWithoutExactVersionNeverIssuesDelete() async throws {
         for versionHeader in MissingVersionHeader.allCases {
             let account = Self.account(name: "Backup")
@@ -443,6 +476,9 @@ private actor CrossBucketSafetyTransport: OSSHTTPTransport {
         self.destinationBucket = destinationBucket
     }
 
+    private var targetExists = false
+    func createConflictingTarget() { targetExists = true }
+
     func recordedRequests() -> [URLRequest] { requests }
 
     func send(
@@ -462,6 +498,7 @@ private actor CrossBucketSafetyTransport: OSSHTTPTransport {
             return .testResponse(data: Self.emptyListing)
         }
         if method == "HEAD", isDestination, path.hasPrefix("/archive/") {
+            if targetExists && path == "/archive/first-long.txt" { return .testResponse(headers: ["Content-Length": "1", "ETag": "other", "x-oss-version-id": "concurrent"]) }
             return .testResponse(status: 404)
         }
         if method == "HEAD", isSource {

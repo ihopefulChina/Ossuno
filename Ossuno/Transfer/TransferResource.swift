@@ -38,6 +38,10 @@ final class TransferResource: @unchecked Sendable {
         self.init(onFinish: onFinish)
     }
 
+    func transferCleanup(of url: URL) {
+        lock.withLock { cleanupURLs.removeAll { $0 == url } }
+    }
+
     func finish() {
         let payload: ([URL], (@Sendable () -> Void)?)? = lock.withLock {
             guard !isFinished else { return nil }

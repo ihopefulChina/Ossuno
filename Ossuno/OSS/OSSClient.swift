@@ -61,8 +61,37 @@ struct OSSClient: Sendable {
     }
 
     func listBuckets() async throws -> [OSSBucket] {
-        let response = try await perform(method: "GET", bucket: nil, key: nil)
-        return try OSSXML.buckets(from: response.data)
+        var buckets: [OSSBucket] = []
+        var seen = Set<String>()
+        var query: [(String, String)] = []
+        while true {
+            let response = try await perform(method: "GET", bucket: nil, key: nil, query: query)
+            let page = try OSSXML.bucketPage(from: response.data)
+            buckets.append(contentsOf: page.buckets)
+            guard let marker = page.nextMarker else { return buckets }
+            guard seen.insert(marker).inserted else {
+                throw OSSServiceError(statusCode: 0, code: "InvalidPagination", message: "Bucket 列表分页标记重复", requestId: "")
+            }
+            query = [("marker", marker)]
+        }
+    }
+
+    /// Reads all versions and delete markers in a small prefix. Never returns a partial list.
+    func versionsInSmallPrefix(_ prefix: String) async throws -> [(key: String, versionID: String)] {
+        guard let bucket else { throw Self.missingBucket }
+        let response = try await perform(method: "GET", bucket: bucket, key: nil,
+                                         query: [("versions", ""), ("prefix", prefix)])
+        let root = try OSSXML.parse(response.data)
+        guard root.name == "ListVersionsResult", root.child("IsTruncated")?.string == "false" else {
+            throw CloudObjectOperationError.incompleteListing
+        }
+        return try (root.children("Version") + root.children("DeleteMarker")).map { entry in
+            guard let key = entry.child("Key")?.ossText, key.hasPrefix(prefix),
+                  let versionID = Self.exactVersionID(entry.child("VersionId")?.string) else {
+                throw CloudObjectOperationError.incompleteListing
+            }
+            return (key, versionID)
+        }
     }
 
     func bucketVersioningStatus() async throws -> OSSBucketVersioningStatus {
@@ -235,6 +264,7 @@ struct OSSClient: Sendable {
         key: String,
         expected: OSSObjectIdentity
     ) async throws {
+        guard expected.hasExactVersion else { throw Self.destinationChanged(key: key) }
         do {
             let current = try await head(key: key)
             guard Self.matchesObjectIdentity(current, expected: expected)
@@ -765,9 +795,6 @@ struct OSSClient: Sendable {
             knownStatus: versioningStatus,
             allowVersionedCreate: allowVersionedCreate
         )
-        if !overwrite, preflightDestination, try await objectExists(key: destKey) {
-            throw Self.objectAlreadyExists
-        }
         var source = "/" + OSSSigner.uriEncode(sourceBucket, encodeSlash: true)
             + "/" + OSSSigner.uriEncode(sourceKey, encodeSlash: false)
         if let sourceVersionID, !sourceVersionID.isEmpty {
@@ -836,6 +863,9 @@ struct OSSClient: Sendable {
             overwrite: overwrite,
             allowVersionedCreate: allowVersionedCreate
         )
+        if !overwrite, preflightDestination, try await objectExists(key: destKey) {
+            throw Self.objectAlreadyExists
+        }
         if let expectedDestination {
             // This HEAD is intentionally the last network operation before the
             // mutating COPY. OSS has no destination If-Match for CopyObject.
@@ -859,6 +889,7 @@ struct OSSClient: Sendable {
                 headersToReplace: headersToReplace,
                 sourceMetadata: sourceMetadata,
                 sourceTags: sourceTags,
+                preflightDestination: preflightDestination,
                 requireCommittedVersionID: requireCommittedVersionID,
                 allowVersionedCreate: allowVersionedCreate,
                 expectedDestination: expectedDestination
@@ -906,6 +937,7 @@ struct OSSClient: Sendable {
         headersToReplace: [String: String]?,
         sourceMetadata: ObjectHead?,
         sourceTags: [OSSObjectTag],
+        preflightDestination: Bool,
         requireCommittedVersionID: Bool,
         allowVersionedCreate: Bool,
         expectedDestination: OSSObjectIdentity?
@@ -1022,6 +1054,9 @@ struct OSSClient: Sendable {
                 overwrite: overwrite,
                 allowVersionedCreate: allowVersionedCreate
             )
+            if !overwrite, preflightDestination, try await objectExists(key: destKey) {
+                throw Self.objectAlreadyExists
+            }
             if let expectedDestination {
                 // Parts can take long enough for the destination to change.
                 // Re-check immediately before Complete; OSS has no destination
@@ -1516,16 +1551,7 @@ struct OSSClient: Sendable {
         guard let bucket else { throw Self.missingBucket }
         try FileSafety.validate(destination: destination, root: root)
         let destinationExists = FileManager.default.fileExists(atPath: destination.path)
-        var allowOverwrite = overwrite
-        if destinationExists, !allowOverwrite {
-            let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value
-            // A previous failed attempt can leave a 0-byte placeholder. That
-            // is not user data; replace it instead of stalling the download.
-            if size == 0 {
-                allowOverwrite = true
-            }
-        }
-        if destinationExists, !allowOverwrite {
+        if destinationExists, !overwrite {
             throw OSSServiceError(
                 statusCode: 0,
                 code: "LocalFileExists",
@@ -1561,9 +1587,13 @@ struct OSSClient: Sendable {
         guard let remoteETag else {
             return try await downloadWholeObject(
                 key: key,
+                expectedSize: total,
+                expectedETag: Self.normalizedETag(expectedETag),
+                versionID: remote.versionID,
+                expectedCRC64: remoteCRC64,
                 to: destination,
                 within: root,
-                overwrite: allowOverwrite,
+                overwrite: overwrite,
                 beforeReplacingExisting: beforeReplacingExisting,
                 onProgress: onProgress
             )
@@ -1682,7 +1712,7 @@ struct OSSClient: Sendable {
         }
         try FileSafety.validate(destination: destination, root: root)
         if FileManager.default.fileExists(atPath: destination.path) {
-            guard allowOverwrite else {
+            guard overwrite else {
                 throw OSSServiceError(statusCode: 0, code: "LocalFileExists", message: "本地已有同名文件，未覆盖", requestId: "")
             }
             try beforeReplacingExisting?()
@@ -1699,6 +1729,10 @@ struct OSSClient: Sendable {
     /// a strong ETag; fall back to a single GET so those keys still land.
     private func downloadWholeObject(
         key: String,
+        expectedSize: Int64,
+        expectedETag: String?,
+        versionID: String?,
+        expectedCRC64: UInt64?,
         to destination: URL,
         within root: URL,
         overwrite: Bool,
@@ -1713,12 +1747,29 @@ struct OSSClient: Sendable {
             try FileManager.default.removeItem(at: temporary)
         }
         do {
-            let verified = try await download(
-                key: key,
-                to: temporary,
-                within: root,
-                onProgress: onProgress
+            guard let bucket else { throw Self.missingBucket }
+            let response = try await perform(
+                method: "GET", bucket: bucket, key: key,
+                query: versionID.map { [("versionId", $0)] } ?? [],
+                headers: expectedETag.map { ["If-Match": Self.quotedETag($0)] } ?? [:],
+                downloadTo: temporary, downloadRoot: root, onProgress: onProgress,
+                verifyDownloadIntegrity: true
             )
+            let bytes = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            let responseETag = response.headers.value("ETag")
+            let versionMatches = Self.exactVersionID(versionID) != nil && response.headers.value("x-oss-version-id") == versionID
+            let etagMatches = Self.matchesETag(responseETag, expected: expectedETag)
+            guard bytes.map(Int64.init) == expectedSize,
+                  versionID == nil || response.headers.value("x-oss-version-id") == versionID,
+                  expectedETag == nil || etagMatches || (responseETag == nil && (versionMatches || expectedCRC64 != nil))
+            else { throw Self.remoteObjectChanged }
+            if let expectedCRC64 {
+                let local = try CRC64XZ.checksum(fileURL: temporary)
+                guard local == expectedCRC64 else {
+                    throw OSSIntegrityError(localCRC64: local, serverValue: String(expectedCRC64))
+                }
+            }
+            let verified = expectedCRC64 != nil || response.headers.value("x-oss-hash-crc64ecma") != nil
             try FileSafety.validate(destination: destination, root: root)
             if FileManager.default.fileExists(atPath: destination.path) {
                 guard overwrite else {
@@ -1755,13 +1806,13 @@ struct OSSClient: Sendable {
         }
     }
 
-    func objectData(key: String, process: String? = nil) async throws -> Data {
+    func objectData(key: String, process: String? = nil, maximumBytes: Int? = nil) async throws -> Data {
         guard let bucket else { throw Self.missingBucket }
         var query: [(String, String)] = []
         if let process, !process.isEmpty {
             query.append(("x-oss-process", process))
         }
-        let response = try await perform(method: "GET", bucket: bucket, key: key, query: query)
+        let response = try await perform(method: "GET", bucket: bucket, key: key, query: query, maximumBytes: maximumBytes)
         if (process ?? "").isEmpty {
             _ = try Self.verifyCRC64(
                 local: CRC64XZ.checksum(response.data),
@@ -2167,7 +2218,7 @@ struct OSSClient: Sendable {
         requestId: ""
     )
 
-    private static func destinationChanged(key: String) -> OSSServiceError {
+    static func destinationChanged(key: String) -> OSSServiceError {
         OSSServiceError(
             statusCode: 0,
             code: "DestinationChanged",
@@ -2207,6 +2258,7 @@ struct OSSClient: Sendable {
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
         checksCancellation: Bool = true,
         verifyDownloadIntegrity: Bool = true,
+        maximumBytes: Int? = nil,
         retryMode: RequestRetryMode = .automatic
     ) async throws -> HTTPResponse {
         guard let url = makeURL(bucket: bucket, key: key, query: query) else {
@@ -2245,12 +2297,13 @@ struct OSSClient: Sendable {
             }
 
             do {
-                let result = try await transport.send(
-                    request,
-                    body: httpBody,
-                    download: downloadTo != nil,
-                    onProgress: onProgress
-                )
+                let result: OSSHTTPResult
+                if let maximumBytes {
+                    result = try await transport.get(request, maximumBytes: maximumBytes)
+                } else {
+                    result = try await transport.send(request, body: httpBody, download: downloadTo != nil,
+                                                      onProgress: onProgress)
+                }
                 if retryMode.allowsRetry(method: method), let delay = retryPolicy.delay(
                     afterAttempt: attempt,
                     outcome: .httpStatus(result.status),
@@ -2358,7 +2411,7 @@ struct OSSClient: Sendable {
         return true
     }
 
-    private static func isForbiddenOverwrite(_ error: OSSServiceError) -> Bool {
+    static func isForbiddenOverwrite(_ error: OSSServiceError) -> Bool {
         error.code == "FileAlreadyExists"
             || error.code == "ObjectAlreadyExists"
             || (error.statusCode == 409 && error.code.isEmpty)
@@ -2593,7 +2646,7 @@ struct OSSClient: Sendable {
             && matchesETag(current.etag, expected: expected.etag)
     }
 
-    private static func exactVersionID(_ value: String?) -> String? {
+    static func exactVersionID(_ value: String?) -> String? {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,

@@ -92,7 +92,10 @@ struct BrowserView: View {
             modelRef.paste()
         }
         .onChange(of: photos) { _, items in
-            Task { await importPhotos(modelRef, items: items) }
+            guard !items.isEmpty else { return }
+            photos = []
+            guard let batch = modelRef.photoImportBatch() else { return }
+            Task { await importPhotos(modelRef, items: items, destination: batch) }
         }
         .task(id: searchRequest) {
             #if DEBUG
@@ -614,20 +617,23 @@ struct BrowserView: View {
             .background(.bar, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private func importPhotos(_ modelRef: AppModel, items: [PhotosPickerItem]) async {
-        guard !items.isEmpty else { return }
-        var urls: [URL] = []
+    private func importPhotos(_ modelRef: AppModel, items: [PhotosPickerItem], destination: PendingUploadBatch) async {
+        var batch = destination
         for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self) {
-                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                let url = FileManager.default.temporaryDirectory.appending(path: "photo-\(UUID().uuidString).\(ext)")
-                try? data.write(to: url)
-                urls.append(url)
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+            let url = FileManager.default.temporaryDirectory.appending(path: "photo-\(UUID().uuidString).\(ext)")
+            do {
+                try data.write(to: url, options: .atomic)
+                batch.urls.append(url)
+                batch.ownedTemporaryURLs.insert(url)
+            } catch {
+                continue
             }
         }
-        photos = []
-        if !urls.isEmpty {
-            modelRef.upload(urls: urls, ownedTemporaryURLs: Set(urls))
+        modelRef.finishPhotoImport(batch)
+        if batch.urls.count < items.count {
+            modelRef.present("有 \(items.count - batch.urls.count) 张照片未能读取或保存，请重新选择后重试", error: true)
         }
     }
 }

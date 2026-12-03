@@ -85,7 +85,31 @@ unregister_from_launch_services() {
     local app_path="$1"
     local lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     [[ -x "$lsregister" && -d "$app_path" ]] || return 0
+    # A copy that is not registered makes lsregister exit 1 (-10814). Packaging
+    # should continue; the Open With entry is already gone.
+    # Do not add -f. Combined with -u, Launch Services returns -10814.
     "$lsregister" -u "$app_path" >/dev/null 2>&1 || true
+}
+
+# Unregister alone does not stick. xcodebuild runs `lsregister -f -R -trusted`,
+# and -R descends into the invisible .build directory, so any later recursive
+# scan puts every retained Ossuno.app back into Open With. .metadata_never_index
+# only blocks Spotlight. Drop the document claim from copies that stay on disk
+# so a later scan has nothing to advertise. The packaged app is a separate
+# ditto taken before this runs. /Applications/Ossuno.app is outside these roots.
+drop_document_claims() {
+    local app_path="$1"
+    local plist="$app_path/Contents/Info.plist"
+    [[ -f "$plist" ]] || return 0
+    plutil -extract CFBundleDocumentTypes xml1 -o /dev/null "$plist" 2>/dev/null || return 0
+    plutil -remove CFBundleDocumentTypes "$plist" || {
+        print -u2 "warning: unable to remove document claims from $app_path"
+        return 0
+    }
+    # Info.plist is sealed by the outer signature. Nested frameworks keep theirs.
+    if ! codesign --force --sign - "$app_path"; then
+        print -u2 "warning: unable to re-sign $app_path after removing document claims"
+    fi
 }
 
 thin_macho_tree() {
@@ -167,7 +191,15 @@ stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/ossuno-v$version_slug-dmg.XXXXXX")"
 appcast_dir="$stage_dir/appcast"
 private_key_path="$stage_dir/sparkle-signing.key"
 cleanup() {
-    if [[ "$stage_dir" == "${TMPDIR:-/tmp}"/ossuno-v$version_slug-dmg.* ]]; then
+    local app_path
+    # Staging copies are registered when ditto or generate_appcast writes them.
+    # Drop those entries before the directory disappears.
+    if [[ -d "${stage_dir:-}" ]]; then
+        while IFS= read -r -d '' app_path; do
+            unregister_from_launch_services "$app_path"
+        done < <(find "$stage_dir" -name 'Ossuno.app' -type d -print0)
+    fi
+    if [[ "${stage_dir:-}" == "${TMPDIR:-/tmp}"/ossuno-v$version_slug-dmg.* ]]; then
         rm -rf "$stage_dir"
     fi
 }
@@ -235,6 +267,9 @@ build_architecture() {
     # remaining Mach-O files before the architecture assertion.
     mkdir -p "${packaged_app_path:h}"
     ditto --arch "$architecture" "$built_app_path" "$packaged_app_path"
+    # Staged copy keeps the image claim. The retained build copy must not.
+    drop_document_claims "$built_app_path"
+    unregister_from_launch_services "$built_app_path"
     thin_macho_tree "$packaged_app_path" "$architecture"
     assert_thin_macho_tree "$packaged_app_path" "$architecture"
 
@@ -248,7 +283,7 @@ build_architecture() {
             || fail "$architecture app is not signed with Developer ID Application"
         print -r -- "$signature_details" | grep -Fq "TeamIdentifier=$development_team" \
             || fail "$architecture app team identifier does not match"
-        print -r -- "$signature_details" | grep -Eq '^flags=.*runtime' \
+        print -r -- "$signature_details" | grep -Eq '^CodeDirectory .* flags=[^ ]*[(,]runtime[,)]' \
             || fail "$architecture app does not enable Hardened Runtime"
     fi
 
@@ -281,6 +316,9 @@ build_architecture() {
 }
 
 cd "$repo_dir"
+# Create the Spotlight exclusion before xcodebuild writes a new bundle.
+mkdir -p "$repo_dir/.build"
+touch "$repo_dir/.build/.metadata_never_index"
 for architecture in "${architectures[@]}"; do
     build_architecture "$architecture"
 done
