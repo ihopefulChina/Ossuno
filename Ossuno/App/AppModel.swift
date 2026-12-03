@@ -110,6 +110,7 @@ final class AppModel {
     var overwritePrompt: OverwritePrompt?
     private var pendingUploadBatches: [PendingUploadBatch] = []
     private var isProcessingUploads = false
+    private var isResolvingUploadPrompt = false
     private var uploadGeneration = 0
     private var previewGeneration = 0
     private var didLoadWindow = false
@@ -349,18 +350,19 @@ final class AppModel {
     private func selectBucket(_ bucket: OSSBucket, prefix: String) {
         clearBucketSearch()
         invalidateListingAndInspectorRequests()
+        if selectedBucketName != bucket.name { browser.reset() }
         selectedBucketName = bucket.name
         lastBucketName = bucket.name
         browser.navigate(to: prefix, record: false)
         browser.backStack = []
         browser.forwardStack = []
-        Task { await refreshListing() }
+        scheduleNavigationListing()
     }
 
     func openFolder(_ folder: OSSFolder) {
         invalidateListingAndInspectorRequests()
         browser.navigate(to: folder.prefix)
-        Task { await refreshListing() }
+        scheduleNavigationListing()
     }
 
     var isCurrentFolderFavorite: Bool {
@@ -401,6 +403,8 @@ final class AppModel {
         }
     }
 
+    private var navigationGeneration = 0
+
     func openFavorite(_ favorite: FavoriteLocation) {
         guard let account = accounts.first(where: { $0.id == favorite.accountID }) else {
             favorites.remove(favorite)
@@ -420,15 +424,16 @@ final class AppModel {
             browser.reset()
         }
 
+        navigationGeneration += 1
+        let generation = navigationGeneration
         Task {
-            if selectedAccountID == expectedAccountID,
-               !buckets.contains(where: { $0.name == expectedBucketName }) {
-                await refreshBuckets(selecting: expectedBucketName)
+            guard navigationGeneration == generation, selectedAccountID == expectedAccountID else { return }
+            if !buckets.contains(where: { $0.name == expectedBucketName }) {
+                guard await refreshBuckets(forFavorite: generation) else { return }
             }
-            guard selectedAccountID == expectedAccountID else { return }
+            guard navigationGeneration == generation, selectedAccountID == expectedAccountID else { return }
             guard let bucket = buckets.first(where: { $0.name == expectedBucketName }) else {
-                favorites.remove(favorite)
-                present("这个常用位置的存储空间已不存在", error: true)
+                present("当前账号无法访问这个常用位置的存储空间", error: true)
                 return
             }
             selectBucket(bucket, prefix: favorite.prefix)
@@ -438,26 +443,41 @@ final class AppModel {
     func goToPrefix(_ prefix: String) {
         invalidateListingAndInspectorRequests()
         browser.navigate(to: prefix)
-        Task { await refreshListing() }
+        scheduleNavigationListing()
     }
 
     func goBack() {
         guard browser.goBack() else { return }
         invalidateListingAndInspectorRequests()
-        Task { await refreshListing() }
+        scheduleNavigationListing()
     }
 
     func goForward() {
         guard browser.goForward() else { return }
         invalidateListingAndInspectorRequests()
+        scheduleNavigationListing()
+    }
+
+    private func scheduleNavigationListing() {
+        browser.isLoading = true
         Task { await refreshListing() }
     }
 
     func refreshListing() async {
-        guard let client = makeClient(),
-              let accountID = selectedAccountID,
-              let bucketName = selectedBucketName
-        else { return }
+        guard let account = selectedAccount, let bucket = selectedBucket else {
+            browser.isLoading = false
+            return
+        }
+        let accountID = account.id
+        let bucketName = bucket.name
+        let client: OSSClient
+        do {
+            client = try clientProvider(account, bucket)
+        } catch {
+            browser.isLoading = false
+            browser.errorMessage = error.localizedDescription
+            return
+        }
         listingLoadTask?.cancel()
         let prefix = browser.prefix
         let context = listingRequestGate.begin(
@@ -662,7 +682,7 @@ final class AppModel {
         requestRename(key: key)
     }
 
-    func runBucketSearch(now: Date = .now) async {
+    func runBucketSearch(now: Date = .now, forceRefresh: Bool = false) async {
         guard searchScope == .bucket,
               let accountID = selectedAccountID,
               let bucketName = selectedBucketName,
@@ -677,7 +697,7 @@ final class AppModel {
             text: browser.searchText,
             filter: searchFilter
         )
-        await searchController.search(query: query, now: now) { token in
+        await searchController.search(query: query, now: now, forceRefresh: forceRefresh) { token in
             try await client.listObjectPage(prefix: "", token: token)
         }
         selectSearchKeys(searchSelectedKeys)
@@ -703,8 +723,10 @@ final class AppModel {
         browser.replaceSelection([object.key])
     }
 
-    func refreshBuckets(selecting preferred: String? = nil) async {
-        guard let account = selectedAccount else { return }
+    @discardableResult
+    func refreshBuckets(selecting preferred: String? = nil, forFavorite generation: Int? = nil) async -> Bool {
+        guard let account = selectedAccount else { return false }
+        var loaded = false
         bucketLoadTask?.cancel()
         let context = bucketRequestGate.begin(
             accountID: account.id,
@@ -713,13 +735,31 @@ final class AppModel {
             objectKey: nil
         )
         isLoadingBuckets = true
+        defer {
+            if bucketRequestGate.canCommit(context) {
+                isLoadingBuckets = false
+                bucketLoadTask = nil
+            }
+        }
         do {
             let client = try clientProvider(account, nil)
             let task = Task { try await client.listBuckets() }
             bucketLoadTask = task
             let list = try await task.value
-            guard bucketRequestGate.canCommit(context), selectedAccountID == context.accountID else { return }
+            guard bucketRequestGate.canCommit(context), selectedAccountID == context.accountID else { return false }
+            if let generation, navigationGeneration != generation { return false }
+            loaded = true
             buckets = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            // The favorite selects its folder once this list is available.
+            if generation != nil {
+                if let current = selectedBucketName, !buckets.contains(where: { $0.name == current }) {
+                    invalidateListingAndInspectorRequests(invalidateNavigation: false)
+                    clearBucketSearch()
+                    selectedBucketName = nil
+                    browser.reset()
+                }
+                return true
+            }
             let current = selectedBucketName
             if let current, buckets.contains(where: { $0.name == current }) {
                 lastBucketName = current
@@ -730,18 +770,20 @@ final class AppModel {
                 selectBucket(match)
             } else if let first = buckets.first {
                 selectBucket(first)
+            } else {
+                invalidateListingAndInspectorRequests()
+                clearBucketSearch()
+                selectedBucketName = nil
+                browser.reset()
             }
         } catch is CancellationError {
             // A newer account request replaced this one.
         } catch {
-            if bucketRequestGate.canCommit(context) {
+            if bucketRequestGate.canCommit(context), generation == nil || generation == navigationGeneration {
                 present(error.localizedDescription, error: true)
             }
         }
-        if bucketRequestGate.canCommit(context) {
-            isLoadingBuckets = false
-            bucketLoadTask = nil
-        }
+        return loaded && bucketRequestGate.canCommit(context)
     }
 
     var thumbnailScope: String {
@@ -824,6 +866,14 @@ final class AppModel {
             }
             throw primary
         }
+        searchController.invalidate(accountID: account.id)
+        invalidateAllBrowserRequests()
+        if selectedAccountID != account.id || found.isEmpty {
+            browser.reset()
+            selectedBucketName = nil
+        } else {
+            browser.clearListing()
+        }
         accounts = updatedAccounts
         buckets = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         selectedAccountID = account.id
@@ -837,19 +887,16 @@ final class AppModel {
             selectBucket(first)
         }
         present("已连接，共 \(found.count) 个存储空间")
-        notifyOtherSessionsOfAccountChange()
+        notifyOtherSessionsOfAccountChange(accountID: account.id)
     }
 
-    private func notifyOtherSessionsOfAccountChange() {
-        for session in services.sessions where session !== self {
-            session.refreshAfterExternalAccountChange()
+    private func notifyOtherSessionsOfAccountChange(accountID: UUID) {
+        for session in services.sessions where session !== self && session.selectedAccountID == accountID {
+            session.searchController.invalidate(accountID: accountID)
+            session.invalidateAllBrowserRequests()
+            session.browser.clearListing()
+            Task { await session.refreshBuckets(selecting: session.selectedBucketName) }
         }
-    }
-
-    func refreshAfterExternalAccountChange() {
-        pruneIfNeeded()
-        guard selectedAccount != nil else { return }
-        Task { await refreshBuckets(selecting: selectedBucketName) }
     }
 
     func deleteAccount(_ account: OSSAccount) {
@@ -938,21 +985,34 @@ final class AppModel {
         Task { await processPendingUploads() }
     }
 
+    func photoImportBatch() -> PendingUploadBatch? {
+        guard let account = selectedAccount, let bucket = selectedBucket, let client = makeClient() else {
+            present("请先选择照片上传的目标存储空间", error: true)
+            return nil
+        }
+        return PendingUploadBatch(urls: [], prefix: browser.prefix, applyTemplate: browser.prefix.isEmpty,
+                                  ownedTemporaryURLs: [], client: client, account: account, bucket: bucket)
+    }
+
+    func finishPhotoImport(_ batch: PendingUploadBatch) {
+        guard !batch.urls.isEmpty else { return }
+        guard accounts.contains(where: { $0.id == batch.account.id }),
+              !isBucketOrganizing(accountID: batch.account.id, bucketName: batch.bucket.name) else {
+            for url in batch.ownedTemporaryURLs { try? FileManager.default.removeItem(at: url) }
+            present("照片导入已取消，原目标账号或存储空间当前不可用", error: true)
+            return
+        }
+        pendingUploadBatches.append(batch)
+        Task { await processPendingUploads() }
+    }
+
     func confirmOverwrite() {
         guard let prompt = overwritePrompt else { return }
         guard prompt.canOverwriteSafely else {
-            present("安全覆盖要求 Bucket 已开启版本控制", error: true)
+            present("安全覆盖要求 Bucket 已开启版本控制，且目标具有可确认的精确版本", error: true)
             return
         }
-        overwritePrompt = nil
-        commit(
-            plan: prompt.plan,
-            client: prompt.client,
-            account: prompt.account,
-            bucket: prompt.bucket,
-            overwriteDestinations: prompt.overwriteDestinations
-        )
-        Task { await processPendingUploads() }
+        resolveUploadPrompt(prompt, policy: .replace)
     }
 
     func skipOverwriteConflicts() {
@@ -979,7 +1039,7 @@ final class AppModel {
         guard !isProcessingUploads else { return }
         isProcessingUploads = true
         defer { isProcessingUploads = false }
-        while overwritePrompt == nil, let batch = pendingUploadBatches.first {
+        while overwritePrompt == nil, !isResolvingUploadPrompt, let batch = pendingUploadBatches.first {
             pendingUploadBatches.removeFirst()
             await beginUpload(
                 urls: batch.urls,
@@ -1004,6 +1064,7 @@ final class AppModel {
     ) async {
         uploadGeneration += 1
         let generation = uploadGeneration
+        let policy = settings.transferConflictPolicy
         let options = TransferEngine.UploadPreparationOptions(
             // Browsing filters must never discard files selected for upload.
             imagesOnly: false,
@@ -1025,6 +1086,10 @@ final class AppModel {
             transfers.enqueue(plan: plan, client: client, account: account, bucket: bucket, settings: settings)
             return
         }
+        let scope = TransferEngine.UploadScope(accountID: account.id, bucketName: bucket.name)
+        await transfers.acquireUploadPlanning(scope)
+        defer { transfers.releaseUploadPlanning(scope) }
+        let pendingKeys = transfers.activeUploadKeys(in: scope)
         let existingIdentities: [String: OSSObjectIdentity]
         do {
             let existing = try await existingKeys(among: viable.map(\.objectKey), client: client)
@@ -1033,8 +1098,7 @@ final class AppModel {
                 client: client
             )
         } catch {
-            transfers.abandon(plan: plan)
-            present("无法确认目标是否已有同名文件，已取消上传", error: true)
+            handleUploadPreflightFailure(error, plan: plan, client: client, account: account, bucket: bucket)
             return
         }
         guard generation == uploadGeneration else {
@@ -1043,8 +1107,8 @@ final class AppModel {
         }
         let existing = Set(existingIdentities.keys)
         let needsOverwriteCapability = !existing.isEmpty
-            && (settings.transferConflictPolicy == .ask
-                || settings.transferConflictPolicy == .replace)
+            && (policy == .ask
+                || policy == .replace)
         let overwriteSafetyStatus: OSSBucketVersioningStatus?
         if needsOverwriteCapability {
             do {
@@ -1061,19 +1125,19 @@ final class AppModel {
             transfers.abandon(plan: plan)
             return
         }
-        let resolutions = TransferConflictPlanner.plan(
-            keys: viable.map(\.objectKey),
-            existing: existing,
-            policy: settings.transferConflictPolicy,
-            folderRoots: TransferConflictPlanner.folderRoots(
-                for: viable.map(\.objectKey),
-                destinationPrefix: prefix,
-                applyTemplate: applyTemplate,
-                template: account.prefixTemplate
+        let resolutions: [TransferConflictResolution]
+        do {
+            resolutions = try await uploadResolutions(
+                for: plan, prefix: prefix, template: account.prefixTemplate, applyTemplate: applyTemplate,
+                existing: policy == .keepBoth ? existing.union(pendingKeys) : existing, policy: policy, client: client
             )
-        )
-        let replaceNeedsSafePrompt = settings.transferConflictPolicy == .replace
-            && overwriteSafetyStatus != .enabled
+        } catch {
+            handleUploadPreflightFailure(error, plan: plan, client: client, account: account, bucket: bucket)
+            return
+        }
+        guard generation == uploadGeneration else { transfers.abandon(plan: plan); return }
+        let replaceNeedsSafePrompt = policy == .replace
+            && (overwriteSafetyStatus != .enabled || !existingIdentities.values.allSatisfy(\.hasExactVersion))
         let conflictItems = zip(viable, resolutions).compactMap {
             item,
             resolution -> TransferEngine.PlannedUpload? in
@@ -1115,7 +1179,7 @@ final class AppModel {
             account: account,
             bucket: bucket,
             excludingSources: applied.excludedSources,
-            overwriteDestinations: settings.transferConflictPolicy == .replace
+            overwriteDestinations: policy == .replace
                 ? existingIdentities.filter { key, _ in
                     applied.plan.items.contains { $0.objectKey == key }
                 }
@@ -1125,28 +1189,87 @@ final class AppModel {
 
     func keepBothOverwriteConflicts() {
         guard let prompt = overwritePrompt else { return }
+        resolveUploadPrompt(prompt, policy: .keepBoth)
+    }
+
+    private func resolveUploadPrompt(_ prompt: OverwritePrompt, policy: TransferConflictPolicy) {
+        isResolvingUploadPrompt = true
         overwritePrompt = nil
-        let viable = prompt.plan.items.filter { $0.failure == nil }
-        let resolutions = TransferConflictPlanner.plan(
-            keys: viable.map(\.objectKey),
-            existing: prompt.existingKeys,
-            policy: .keepBoth,
-            folderRoots: TransferConflictPlanner.folderRoots(
-                for: viable.map(\.objectKey),
-                destinationPrefix: prompt.destinationPrefix,
-                applyTemplate: prompt.applyTemplate,
-                template: prompt.account.prefixTemplate
+        Task {
+            let scope = TransferEngine.UploadScope(accountID: prompt.account.id,
+                                                   bucketName: prompt.bucket?.name ?? prompt.client.bucket ?? "")
+            await transfers.acquireUploadPlanning(scope)
+            do {
+                var existing = prompt.existingKeys
+                if policy == .keepBoth {
+                    existing.formUnion(transfers.activeUploadKeys(in: scope))
+                    let keys = prompt.plan.items.filter { $0.failure == nil }.map(\.objectKey)
+                    existing.formUnion(try await existingKeys(among: keys, client: prompt.client))
+                }
+                let resolutions = try await uploadResolutions(
+                    for: prompt.plan, prefix: prompt.destinationPrefix, template: prompt.account.prefixTemplate,
+                    applyTemplate: prompt.applyTemplate, existing: existing, policy: policy,
+                    client: prompt.client
+                )
+                guard accounts.contains(where: { $0.id == prompt.account.id }) else {
+                    throw AccountSaveError.accountDeleted
+                }
+                let applied = applyingUploadResolutions(to: prompt.plan, resolutions: resolutions)
+                commit(plan: applied.plan, client: prompt.client, account: prompt.account, bucket: prompt.bucket,
+                       excludingSources: applied.excludedSources,
+                       overwriteDestinations: policy == .replace ? prompt.overwriteDestinations : [:])
+            } catch {
+                handleUploadPreflightFailure(error, plan: prompt.plan, client: prompt.client,
+                                             account: prompt.account, bucket: prompt.bucket)
+            }
+            transfers.releaseUploadPlanning(scope)
+            isResolvingUploadPrompt = false
+            await processPendingUploads()
+        }
+    }
+
+    private func handleUploadPreflightFailure(
+        _ error: Error, plan: TransferEngine.UploadPlan, client: OSSClient, account: OSSAccount, bucket: OSSBucket?
+    ) {
+        if accounts.contains(where: { $0.id == account.id }), !plan.options.ownedTemporaryURLs.isEmpty {
+            transfers.enqueue(plan: plan, client: client, account: account, bucket: bucket, settings: settings,
+                              preflightFailure: error.localizedDescription)
+            present("上传预检失败，临时文件已保留，可在传输列表重试：\(error.localizedDescription)", error: true)
+        } else {
+            transfers.abandon(plan: plan)
+            present("上传预检失败：\(error.localizedDescription)", error: true)
+        }
+    }
+
+    private func uploadResolutions(
+        for plan: TransferEngine.UploadPlan, prefix: String, template: String, applyTemplate: Bool,
+        existing: Set<String>, policy: TransferConflictPolicy, client: OSSClient
+    ) async throws -> [TransferConflictResolution] {
+        let keys = plan.items.filter { $0.failure == nil }.map(\.objectKey)
+        let roots = TransferConflictPlanner.folderRoots(for: keys, destinationPrefix: prefix,
+                                                       applyTemplate: applyTemplate, template: template)
+        var occupied = existing
+        var checked = Set(keys)
+        while true {
+            var candidates = Set<String>()
+            let resolutions = TransferConflictPlanner.plan(
+                keys: keys, existing: occupied, policy: policy, folderRoots: roots,
+                isOccupied: { key in
+                    if !checked.contains(key) { candidates.insert(key) }
+                    return occupied.contains(key)
+                }
             )
-        )
-        let applied = applyingUploadResolutions(to: prompt.plan, resolutions: resolutions)
-        commit(
-            plan: applied.plan,
-            client: prompt.client,
-            account: prompt.account,
-            bucket: prompt.bucket,
-            excludingSources: applied.excludedSources
-        )
-        Task { await processPendingUploads() }
+            guard !candidates.isEmpty else { return resolutions }
+            try Task.checkCancellation()
+            let files = candidates.filter { !$0.hasSuffix("/") }
+            var found = try await existingKeys(among: Array(files), client: client)
+            for folder in candidates where folder.hasSuffix("/") {
+                if try await prefixHasObjects(folder, client: client) { found.insert(folder) }
+            }
+            if found.isEmpty { return resolutions }
+            occupied.formUnion(found)
+            checked.formUnion(candidates)
+        }
     }
 
     private func applyingUploadResolutions(
@@ -1336,10 +1459,23 @@ final class AppModel {
         }
         if deferConfirmation {
             DispatchQueue.main.async { [weak self] in
-                self?.wantsDeleteConfirmation = true
+                guard let self, !pendingDeleteKeys.isEmpty else { return }
+                wantsDeleteConfirmation = true
             }
         } else {
             wantsDeleteConfirmation = true
+        }
+    }
+
+    func confirmPendingDelete() {
+        let keys = pendingDeleteKeys
+        let account = selectedAccountID
+        let bucket = selectedBucketName
+        let prefix = browser.prefix
+        Task {
+            guard !keys.isEmpty, pendingDeleteKeys == keys,
+                  selectedAccountID == account, selectedBucketName == bucket, browser.prefix == prefix else { return }
+            await deleteSelection()
         }
     }
 
@@ -1815,6 +1951,8 @@ final class AppModel {
         let destination = destinationPrefix ?? browser.prefix
         if let item = resolvedClipboardItem {
             if item.mode == .move,
+               item.payload.accountID == selectedAccountID,
+               item.payload.bucketName == selectedBucketName,
                CloudObjectOperation.staysInPlace(
                 objectKeys: item.payload.objectKeys,
                 folderPrefixes: item.payload.folderPrefixes,
@@ -1894,7 +2032,8 @@ final class AppModel {
         _ payload: CloudDragPayload,
         to destinationPrefix: String,
         mode: CloudOperationMode,
-        conflictPolicy overridePolicy: TransferConflictPolicy? = nil
+        conflictPolicy overridePolicy: TransferConflictPolicy? = nil,
+        approvedDestinations: [String: OSSObjectIdentity]? = nil
     ) async -> Bool {
         guard !isOrganizingCloud else {
             present("请等待当前云端整理完成", error: true)
@@ -1908,7 +2047,8 @@ final class AppModel {
                 payload,
                 to: destinationPrefix,
                 mode: mode,
-                conflictPolicy: conflictPolicy
+                conflictPolicy: conflictPolicy,
+                approvedDestinations: approvedDestinations
             )
             return false
         }
@@ -1969,30 +2109,13 @@ final class AppModel {
                 among: mappings.map(\.destinationKey),
                 client: client
             )
-            let conflictVersioningStatus: OSSBucketVersioningStatus?
-            if !existing.isEmpty,
-               conflictPolicy == .ask || conflictPolicy == .replace {
-                do {
-                    conflictVersioningStatus = try await client.bucketVersioningStatus()
-                } catch {
-                    conflictVersioningStatus = nil
-                }
-            } else {
-                conflictVersioningStatus = nil
-            }
-            if !existing.isEmpty,
-               conflictPolicy == .ask
-                || (conflictPolicy == .replace && conflictVersioningStatus != .enabled) {
-                cloudConflictPrompt = CloudConflictPrompt(
-                    payload: payload,
-                    destinationPrefix: destinationPrefix,
-                    mode: mode,
-                    conflictKeys: existing.sorted(),
-                    isCrossBucket: false,
-                    destinationAccountID: accountID,
-                    destinationBucketName: bucketName,
-                    versioningStatus: conflictVersioningStatus
-                )
+            let conflict = await cloudConflict(
+                keys: existing, policy: conflictPolicy, approved: approvedDestinations, client: client,
+                payload: payload, prefix: destinationPrefix, mode: mode, crossBucket: false,
+                accountID: accountID, bucket: bucketName
+            )
+            if let prompt = conflict.prompt {
+                cloudConflictPrompt = prompt
                 return false
             }
 
@@ -2032,7 +2155,7 @@ final class AppModel {
             let operationResult = try await performCloudOperationSafely(
                 resolvedMappings,
                 mode: mode,
-                existingDestinations: conflictPolicy == .replace ? existing : [],
+                expectedDestinations: conflict.identities,
                 client: client
             )
             noteBucketMutated(accountID: accountID, bucketName: bucketName)
@@ -2108,10 +2231,33 @@ final class AppModel {
         }
     }
 
+    private func cloudConflict(
+        keys: Set<String>, policy: TransferConflictPolicy, approved: [String: OSSObjectIdentity]?,
+        client: OSSClient, payload: CloudDragPayload, prefix: String, mode: CloudOperationMode,
+        crossBucket: Bool, accountID: UUID, bucket: String
+    ) async -> (prompt: CloudConflictPrompt?, identities: [String: OSSObjectIdentity]) {
+        guard !keys.isEmpty, policy == .ask || policy == .replace else { return (nil, [:]) }
+        let status = try? await client.bucketVersioningStatus()
+        let identities = status == .enabled
+            ? (try? await existingObjectIdentities(among: Array(keys), client: client)) ?? [:]
+            : [:]
+        let canReplace = status == .enabled && Set(identities.keys) == keys && identities.values.allSatisfy(\.hasExactVersion)
+        if policy == .replace, canReplace,
+           approved == nil || identities.allSatisfy({ approved?[$0.key] == $0.value }) {
+            return (nil, identities)
+        }
+        let prompt = CloudConflictPrompt(
+            payload: payload, destinationPrefix: prefix, mode: mode, conflictKeys: keys.sorted(),
+            isCrossBucket: crossBucket, destinationAccountID: accountID,
+            destinationBucketName: bucket, versioningStatus: status, identities: identities
+        )
+        return (prompt, [:])
+    }
+
     func resolveCloudConflicts(_ policy: TransferConflictPolicy) {
         guard policy != .ask, let prompt = cloudConflictPrompt else { return }
         guard policy != .replace || prompt.canReplaceSafely else {
-            present("安全覆盖要求目标 Bucket 已开启版本控制", error: true)
+            present("安全覆盖要求目标 Bucket 已开启版本控制，且对象具有可确认的精确版本", error: true)
             return
         }
         cloudConflictPrompt = nil
@@ -2122,11 +2268,11 @@ final class AppModel {
             return
         }
         Task {
+            guard selectedAccountID == prompt.destinationAccountID,
+                  selectedBucketName == prompt.destinationBucketName else { return }
             let succeeded = await organizeCloud(
-                prompt.payload,
-                to: prompt.destinationPrefix,
-                mode: prompt.mode,
-                conflictPolicy: policy
+                prompt.payload, to: prompt.destinationPrefix, mode: prompt.mode,
+                conflictPolicy: policy, approvedDestinations: prompt.identities
             )
             if succeeded, prompt.mode == .move {
                 clearCloudClipboard()
@@ -2241,17 +2387,14 @@ final class AppModel {
     private func performCloudOperationSafely(
         _ mappings: [CloudObjectMapping],
         mode: CloudOperationMode,
-        existingDestinations: Set<String>,
+        expectedDestinations: [String: OSSObjectIdentity],
         client: OSSClient
     ) async throws -> (
         cleanupFailures: [String],
         committedDestinationIdentities: [String: OSSObjectIdentity]
     ) {
-        let backupKeys = existingDestinations.intersection(mappings.map(\.destinationKey))
-        let backups = try await createDestinationBackups(keys: backupKeys, client: client)
-        let expectedDestinations = Dictionary(uniqueKeysWithValues: backups.map {
-            ($0.originalKey, $0.originalIdentity)
-        })
+        let backupKeys = Set(expectedDestinations.keys)
+        let backups = try await createDestinationBackups(expected: expectedDestinations, client: client)
         do {
             let committedDestinationIdentities = try await client.performCloudOperation(
                 mappings,
@@ -2349,24 +2492,27 @@ final class AppModel {
     }
 
     private func createDestinationBackups(
-        keys: Set<String>,
+        expected: [String: OSSObjectIdentity],
         client: OSSClient
     ) async throws -> [CloudDestinationBackup] {
-        guard !keys.isEmpty else { return [] }
+        guard !expected.isEmpty else { return [] }
         let root = ".ossuno-rollback/\(UUID().uuidString)/"
         var backups: [CloudDestinationBackup] = []
         do {
-            for originalKey in keys.sorted() {
+            for originalKey in expected.keys.sorted() {
                 let snapshot = try await client.objectSnapshot(key: originalKey)
                 let head = snapshot.head
                 let acl = snapshot.acl
-                guard let originalIdentity = head.identity else {
+                guard let originalIdentity = head.identity, originalIdentity.hasExactVersion else {
                     throw OSSServiceError(
                         statusCode: 0,
                         code: "MissingDestinationIdentity",
                         message: "OSS 未返回目标对象的完整标识，无法安全覆盖：\(originalKey)",
                         requestId: ""
                     )
+                }
+                guard originalIdentity == expected[originalKey] else {
+                    throw OSSClient.destinationChanged(key: originalKey)
                 }
                 let backupKey = root + UUID().uuidString
                 let versionID: String?
@@ -2424,7 +2570,7 @@ final class AppModel {
                 // returned for this write; an unscoped DELETE would merely add
                 // a marker and leave the private backup version behind.
                 backups.append(backup)
-                if Self.exactVersionID(versionID) == nil {
+                if OSSClient.exactVersionID(versionID) == nil {
                     let status = try await client.bucketVersioningStatus()
                     guard status == .disabled else {
                         throw CloudObjectOperationError.copyOutcomeUncertain(
@@ -2451,7 +2597,7 @@ final class AppModel {
         var failures: [String] = []
         for backup in backups.reversed() {
             do {
-                if Self.exactVersionID(backup.backupVersionID) == nil {
+                if OSSClient.exactVersionID(backup.backupVersionID) == nil {
                     guard try await client.bucketVersioningStatus() == .disabled else {
                         failures.append(backup.backupKey)
                         continue
@@ -2472,7 +2618,8 @@ final class AppModel {
         _ payload: CloudDragPayload,
         to destinationPrefix: String,
         mode: CloudOperationMode,
-        conflictPolicy: TransferConflictPolicy
+        conflictPolicy: TransferConflictPolicy,
+        approvedDestinations: [String: OSSObjectIdentity]?
     ) async {
         guard let sourceAccount = accounts.first(where: { $0.id == payload.accountID }),
               let destinationAccount = selectedAccount,
@@ -2526,7 +2673,8 @@ final class AppModel {
                 destinationRegion: destinationBucket.regionID,
                 destinationPrefix: destinationPrefix,
                 objectKeys: payload.objectKeys,
-                folders: folders
+                folders: folders,
+                sameBucket: resolvedSourceBucket.name == destinationBucket.name
             )
             for index in plan.mappings.indices where plan.mappings[index].expectedSize == 0 {
                 if plan.mappings[index].sourceKey.hasSuffix("/") { continue }
@@ -2542,30 +2690,13 @@ final class AppModel {
                 among: plan.mappings.map(\.destinationKey),
                 client: destinationClient
             )
-            let conflictVersioningStatus: OSSBucketVersioningStatus?
-            if !existingDestinations.isEmpty,
-               conflictPolicy == .ask || conflictPolicy == .replace {
-                do {
-                    conflictVersioningStatus = try await destinationClient.bucketVersioningStatus()
-                } catch {
-                    conflictVersioningStatus = nil
-                }
-            } else {
-                conflictVersioningStatus = nil
-            }
-            if !existingDestinations.isEmpty,
-               conflictPolicy == .ask
-                || (conflictPolicy == .replace && conflictVersioningStatus != .enabled) {
-                cloudConflictPrompt = CloudConflictPrompt(
-                    payload: payload,
-                    destinationPrefix: destinationPrefix,
-                    mode: mode,
-                    conflictKeys: existingDestinations.sorted(),
-                    isCrossBucket: true,
-                    destinationAccountID: destinationAccount.id,
-                    destinationBucketName: destinationBucket.name,
-                    versioningStatus: conflictVersioningStatus
-                )
+            let conflict = await cloudConflict(
+                keys: existingDestinations, policy: conflictPolicy, approved: approvedDestinations, client: destinationClient,
+                payload: payload, prefix: destinationPrefix, mode: mode, crossBucket: true,
+                accountID: destinationAccount.id, bucket: destinationBucket.name
+            )
+            if let prompt = conflict.prompt {
+                cloudConflictPrompt = prompt
                 return
             }
             var folderMoves: [(source: String, destination: String)] = payload.folderPrefixes.map { prefix in
@@ -2647,9 +2778,10 @@ final class AppModel {
                 destinationBucket: destinationBucket,
                 sourceClient: sourceClient,
                 destinationClient: destinationClient,
-                overwrite: conflictPolicy == .replace,
+                conflictPolicy: conflictPolicy,
                 renamedConflicts: renamed,
-                existingDestinations: conflictPolicy == .replace ? existingDestinations : [],
+                existingDestinations: Set(conflict.identities.keys),
+                expectedDestinations: conflict.identities,
                 folderMoves: folderMoves.map {
                     CloudFavoriteMove(sourcePrefix: $0.source, destinationPrefix: $0.destination)
                 }
@@ -2698,9 +2830,7 @@ final class AppModel {
                 }
             }
             backups = try await createDestinationBackups(
-                keys: preflight.existingDestinations.intersection(
-                    Set(preflight.plan.mappings.map(\.destinationKey))
-                ),
+                expected: preflight.expectedDestinations,
                 client: preflight.destinationClient
             )
             if preflight.plan.method == .relay {
@@ -2726,38 +2856,39 @@ final class AppModel {
                         requestId: ""
                     )
                 }
-                if preflight.plan.method == .serverSide {
-                    let versionID = try await preflight.destinationClient.copyObject(
-                        fromBucket: preflight.sourceBucket.name,
-                        sourceKey: mapping.sourceKey,
-                        to: mapping.destinationKey,
-                        overwrite: shouldOverwrite,
-                        acl: sourceACL,
-                        sourceETag: sourceHead.etag,
-                        sourceVersionID: sourceHead.versionID,
-                        storageClass: sourceHead.storageClass,
-                        serverSideEncryption: sourceHead.serverSideEncryption,
-                        serverSideEncryptionKeyID: sourceHead.serverSideEncryptionKeyID,
-                        serverSideDataEncryption: sourceHead.serverSideDataEncryption,
-                        allowVersionedCreate: !shouldOverwrite,
-                        requireCommittedVersionID: shouldOverwrite || preflight.mode == .move,
-                        expectedDestination: expectedDestination,
-                        preflightDestination: false
-                    )
-                    if preflight.mode == .move {
-                        guard let versionID,
-                              !versionID.isEmpty,
-                              versionID.caseInsensitiveCompare("null") != .orderedSame
-                        else {
-                            throw CloudObjectOperationError.copyOutcomeUncertain(
-                                destination: mapping.destinationKey
-                            )
-                        }
+                func commitCopy(from bucket: String, key: String, head: ObjectHead) async throws {
+                    let versionID: String?
+                    do {
+                        versionID = try await preflight.destinationClient.copyObject(
+                            fromBucket: bucket,
+                            sourceKey: key,
+                            to: mapping.destinationKey,
+                            overwrite: shouldOverwrite,
+                            acl: sourceACL,
+                            sourceETag: head.etag,
+                            sourceVersionID: head.versionID,
+                            storageClass: sourceHead.storageClass,
+                            serverSideEncryption: sourceHead.serverSideEncryption,
+                            serverSideEncryptionKeyID: sourceHead.serverSideEncryptionKeyID,
+                            serverSideDataEncryption: sourceHead.serverSideDataEncryption,
+                            allowVersionedCreate: !shouldOverwrite,
+                            requireCommittedVersionID: shouldOverwrite || preflight.mode == .move,
+                            expectedDestination: expectedDestination,
+                            sourceSize: head.contentLength,
+                            sourceMetadata: sourceHead,
+                            sourceTags: sourceSnapshot.tags
+                        )
+                    } catch let error as OSSServiceError where preflight.conflictPolicy == .skip &&
+                        OSSClient.isForbiddenOverwrite(error) {
+                        return
                     }
                     copied.append(mapping)
                     if let versionID, !versionID.isEmpty {
                         destinationVersions[mapping.destinationKey] = versionID
                     }
+                }
+                if preflight.plan.method == .serverSide {
+                    try await commitCopy(from: preflight.sourceBucket.name, key: mapping.sourceKey, head: sourceHead)
                 } else {
                     let local = temporaryRoot.appending(path: UUID().uuidString)
                     let tags = sourceSnapshot.tags
@@ -2809,7 +2940,7 @@ final class AppModel {
                         speedLimit: settings.uploadSpeedLimit
                     )
                     stagingObjects[stagingIndex].versionID = receipt.versionID
-                    if Self.exactVersionID(receipt.versionID) == nil {
+                    if OSSClient.exactVersionID(receipt.versionID) == nil {
                         let status = try await preflight.destinationClient.bucketVersioningStatus()
                         guard status == .disabled else {
                             throw CloudObjectOperationError.copyOutcomeUncertain(
@@ -2828,38 +2959,7 @@ final class AppModel {
                         key: stagingKey,
                         versionID: receipt.versionID
                     )
-                    let versionID = try await preflight.destinationClient.copyObject(
-                        from: stagingKey,
-                        to: mapping.destinationKey,
-                        overwrite: shouldOverwrite,
-                        acl: sourceACL,
-                        sourceETag: stagingHead.etag,
-                        sourceVersionID: stagingHead.versionID,
-                        storageClass: sourceHead.storageClass,
-                        serverSideEncryption: sourceHead.serverSideEncryption,
-                        serverSideEncryptionKeyID: sourceHead.serverSideEncryptionKeyID,
-                        serverSideDataEncryption: sourceHead.serverSideDataEncryption,
-                        allowVersionedCreate: !shouldOverwrite,
-                        requireCommittedVersionID: shouldOverwrite || preflight.mode == .move,
-                        expectedDestination: expectedDestination,
-                        preflightDestination: false
-                    )
-                    if preflight.mode == .move {
-                        guard let versionID,
-                              !versionID.isEmpty,
-                              versionID.caseInsensitiveCompare("null") != .orderedSame
-                        else {
-                            throw CloudObjectOperationError.copyOutcomeUncertain(
-                                destination: mapping.destinationKey
-                            )
-                        }
-                    }
-                    // Record the committed destination before any cleanup which
-                    // can still fail, so rollback always includes this object.
-                    copied.append(mapping)
-                    if let versionID, !versionID.isEmpty {
-                        destinationVersions[mapping.destinationKey] = versionID
-                    }
+                    try await commitCopy(from: preflight.destinationBucket.name, key: stagingKey, head: stagingHead)
                     if let stageIndex = stagingObjects.firstIndex(where: { $0.key == stagingKey }) {
                         let stage = stagingObjects[stageIndex]
                         do {
@@ -2881,8 +2981,8 @@ final class AppModel {
                 }
             }
             if preflight.mode == .move {
-                sourceCleanupStarted = true
-                for mapping in preflight.plan.mappings {
+                sourceCleanupStarted = !copied.isEmpty
+                for mapping in copied {
                     guard let snapshot = sourceSnapshots[mapping.sourceKey] else {
                         throw OSSServiceError(
                             statusCode: 0,
@@ -2891,7 +2991,7 @@ final class AppModel {
                             requestId: ""
                         )
                     }
-                    guard let versionID = Self.exactVersionID(snapshot.head.versionID) else {
+                    guard let versionID = OSSClient.exactVersionID(snapshot.head.versionID) else {
                         throw OSSServiceError(
                             statusCode: 0,
                             code: "MissingSourceVersion",
@@ -2969,7 +3069,9 @@ final class AppModel {
                 clearCloudClipboard()
             }
             if cleanupFailures.isEmpty {
-                present(preflight.mode == .move ? "已移动 \(copied.count) 个对象" : "已复制 \(copied.count) 个对象")
+                let skipped = preflight.plan.mappings.count - copied.count
+                let action = preflight.mode == .move ? "已移动" : "已复制"
+                present("\(action) \(copied.count) 个对象" + (skipped > 0 ? "，已跳过 \(skipped) 个同名对象" : ""))
             } else {
                 present("跨 Bucket 操作已完成，但有 \(cleanupFailures.count) 个临时文件未能清理", error: true)
             }
@@ -3101,7 +3203,7 @@ final class AppModel {
         var failures: [String] = []
         for object in objects.reversed() {
             do {
-                if Self.exactVersionID(object.versionID) == nil {
+                if OSSClient.exactVersionID(object.versionID) == nil {
                     guard try await client.bucketVersioningStatus() == .disabled else {
                         failures.append(object.key)
                         continue
@@ -3113,14 +3215,6 @@ final class AppModel {
             }
         }
         return failures
-    }
-
-    private static func exactVersionID(_ value: String?) -> String? {
-        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty,
-              value.caseInsensitiveCompare("null") != .orderedSame
-        else { return nil }
-        return value
     }
 
     func undoLastCloudOperation() async {
@@ -3365,20 +3459,50 @@ final class AppModel {
         root: URL,
         folderRoots: [String] = []
     ) -> (items: [(object: OSSObject, destination: URL)], skipped: Int, overwriteDestinations: [URL: TransferEngine.LocalFileIdentity])? {
-        let rootPath = root.standardizedFileURL.path
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = resolvedRoot.path
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         let relativePaths = items.map { item -> String in
             let path = item.destination.standardizedFileURL.path
             return path.hasPrefix(rootPrefix) ? String(path.dropFirst(rootPrefix.count)) : item.object.name
         }
-        let existing = Set(zip(relativePaths, items).compactMap { relative, item in
-            FileManager.default.fileExists(atPath: item.destination.path) ? relative : nil
+        let localPaths = LocalDownloadPaths(volumeAt: resolvedRoot)
+        let identity = localPaths.identity
+        let pendingPaths = Set(transfers.jobs.compactMap { job -> String? in
+            guard job.kind == .download, job.isActive || job.status == .paused,
+                  let path = job.localURL?.standardizedFileURL.path else { return nil }
+            return identity(path)
         })
+        var pendingDirectories = Set<String>()
+        for path in pendingPaths {
+            var parent = (path as NSString).deletingLastPathComponent
+            while parent.hasPrefix(identity(rootPrefix)), pendingDirectories.insert(parent).inserted {
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+        func isOccupied(_ relative: String) -> Bool {
+            let path = resolvedRoot.appendingPathComponent(relative).standardizedFileURL.path
+            let name = identity(path)
+            return FileManager.default.fileExists(atPath: path) || pendingPaths.contains(name)
+                || pendingDirectories.contains(name)
+        }
+        func blocksDirectory(_ relative: String) -> Bool {
+            let path = resolvedRoot.appendingPathComponent(relative).path
+            var directory: ObjCBool = false
+            return pendingPaths.contains(identity(path))
+                || (FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue)
+        }
+        let existing = Set(relativePaths.filter(isOccupied))
         var policy = settings.transferConflictPolicy
-        if policy == .ask, !existing.isEmpty {
+        let localPlan = policy == .ask || policy == .keepBoth
+            ? localPaths.keepBoth(keys: relativePaths, folderRoots: Set(folderRoots),
+                                  isOccupied: isOccupied, blocksDirectory: blocksDirectory)
+            : []
+        let conflicts = localPlan.filter { $0 != .useOriginal }
+        if policy == .ask, !conflicts.isEmpty {
             let alert = NSAlert()
-            alert.messageText = existing.count == 1 ? "本地已有同名文件" : "本地已有 \(existing.count) 个同名文件"
-            alert.informativeText = "可以替换现有文件、像访达一样保留两者，或跳过这些项目。"
+            alert.messageText = conflicts.count == 1 ? "下载目标有同名文件" : "下载目标有 \(conflicts.count) 个同名文件"
+            alert.informativeText = "可以替换已有文件、保留两者或跳过。同一目标正在下载时，替换会跳过该项。"
             alert.addButton(withTitle: "替换")
             alert.addButton(withTitle: "保留两者")
             alert.addButton(withTitle: "跳过")
@@ -3390,11 +3514,13 @@ final class AppModel {
             default: return nil
             }
         }
-        let resolutions = TransferConflictPlanner.plan(
+        let resolutions = policy == .keepBoth ? localPlan : TransferConflictPlanner.plan(
             keys: relativePaths,
             existing: existing,
             policy: policy,
-            folderRoots: folderRoots
+            folderRoots: folderRoots,
+            identity: identity,
+            isOccupied: isOccupied
         )
         var resolved: [(object: OSSObject, destination: URL)] = []
         var overwriteDestinations: [URL: TransferEngine.LocalFileIdentity] = [:]
@@ -3411,6 +3537,10 @@ final class AppModel {
                 }
                 resolved.append((item.object, destination))
             case .useOriginal:
+                if pendingPaths.contains(identity(item.destination.standardizedFileURL.path)) {
+                    skipped += 1
+                    continue
+                }
                 resolved.append(item)
                 if policy == .replace, existing.contains(relativePaths[index]) {
                     do {
@@ -3671,7 +3801,12 @@ final class AppModel {
         )
     }
 
-    private func invalidateListingAndInspectorRequests() {
+    private func invalidateListingAndInspectorRequests(invalidateNavigation: Bool = true) {
+        if invalidateNavigation { navigationGeneration += 1 }
+        pendingDeleteKeys = []
+        wantsDeleteConfirmation = false
+        previewGeneration += 1
+        previewItem = nil
         listingLoadTask?.cancel()
         listingLoadTask = nil
         listingRequestGate.invalidate()
@@ -3733,7 +3868,10 @@ struct OverwritePrompt: Identifiable {
     /// recoverable overwrite therefore requires an Enabled versioned Bucket.
     var versioningStatus: OSSBucketVersioningStatus? = nil
 
-    var canOverwriteSafely: Bool { versioningStatus == .enabled }
+    var canOverwriteSafely: Bool {
+        versioningStatus == .enabled && existingKeys.isSubset(of: overwriteDestinations.keys)
+            && overwriteDestinations.values.allSatisfy(\.hasExactVersion)
+    }
 
     var title: String {
         conflicts.count == 1 ? "“\(conflicts[0])”已存在" : "\(conflicts.count) 个文件已存在"
@@ -3747,6 +3885,8 @@ struct OverwritePrompt: Identifiable {
         }
         if canOverwriteSafely {
             text += "\n只会替换上面已确认的精确版本；目标若发生变化会自动取消。也可保留两者或跳过。"
+        } else if versioningStatus == .enabled {
+            text += "\n无法确认目标对象的精确版本，请保留两者或跳过。"
         } else if let versioningStatus {
             text += "\nBucket 版本控制为 \(versioningStatus.rawValue)。为防止不可恢复的并发覆盖，请先启用版本控制，或选择保留两者、跳过这些文件。"
         } else {
@@ -3767,7 +3907,12 @@ struct CloudConflictPrompt: Identifiable {
     var destinationBucketName: String
     var versioningStatus: OSSBucketVersioningStatus? = nil
 
-    var canReplaceSafely: Bool { versioningStatus == .enabled }
+    var identities: [String: OSSObjectIdentity]
+
+    var canReplaceSafely: Bool {
+        versioningStatus == .enabled && Set(identities.keys) == Set(conflictKeys)
+            && identities.values.allSatisfy(\.hasExactVersion)
+    }
 
     var title: String {
         conflictKeys.count == 1 ? "目标已有同名项目" : "目标已有 \(conflictKeys.count) 个同名项目"
@@ -3781,6 +3926,8 @@ struct CloudConflictPrompt: Identifiable {
         }
         if canReplaceSafely {
             text += "\n目标已启用版本控制；可替换已确认版本，或选择保留/跳过。"
+        } else if versioningStatus == .enabled {
+            text += "\n无法确认目标对象版本，请重新检查冲突或选择保留两者或跳过。"
         } else if let versioningStatus {
             text += "\n目标 Bucket 版本控制为 \(versioningStatus.rawValue)，安全覆盖已禁用；请选择保留两者或跳过。"
         } else {

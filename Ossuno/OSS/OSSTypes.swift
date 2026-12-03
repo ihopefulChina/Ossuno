@@ -323,6 +323,8 @@ struct ObjectHead: Sendable {
 }
 
 struct OSSObjectIdentity: Equatable, Sendable {
+    var hasExactVersion: Bool { OSSClient.exactVersionID(versionID) != nil }
+
     var etag: String
     var versionID: String?
     var size: Int64

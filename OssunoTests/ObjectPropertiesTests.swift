@@ -3,6 +3,15 @@ import Testing
 @testable import Ossuno
 
 struct ObjectPropertiesTests {
+    @Test func tagsPreserveCaseAndLegalSpaces() {
+        var draft = ObjectPropertiesDraft.empty
+        draft.tags = [" Env ", "env", "Env"].map { EditableProperty(key: $0, value: " v ") }
+        #expect(draft.isValid)
+        #expect(draft.objectTags.map(\.key) == [" Env ", "env", "Env"])
+        draft.tags.append(EditableProperty(key: "Env", value: "other"))
+        #expect(!draft.isValid)
+    }
+
     @Test func tagXMLRoundTripsAllowedCharactersAndSpaces() throws {
         let data = Data("""
         <Tagging><TagSet><Tag><Key>project name</Key><Value>A+B/2026</Value></Tag><Tag><Key>stage</Key><Value>final</Value></Tag></TagSet></Tagging>

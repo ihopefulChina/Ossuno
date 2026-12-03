@@ -26,12 +26,15 @@ final class TransferEngine {
     var uploadSpeedLimit = TransferSpeedLimit.unlimited
     var downloadSpeedLimit = TransferSpeedLimit.unlimited
     var onUploadFinished: (@MainActor () -> Void)?
-    var onAllFinished: (@MainActor () -> Void)?
+    var onAllFinished: (@MainActor ([TransferJob]) -> Void)?
+    private var unfinishedBatchIDs = Set<UUID>()
+    private var finishedBatch: [TransferJob] = []
     var onJournalError: (@MainActor (String) -> Void)?
     private(set) var journalErrorMessage: String?
 
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var taskGenerations: [UUID: UInt64] = [:]
+    private var ownedUploadSources: [UUID: URL] = [:]
     private var resources: [UUID: TransferResource] = [:]
     private var retryDescriptors: [UUID: RetryDescriptor] = [:]
     private var persistedRetries: [UUID: PersistedTransferRetry] = [:]
@@ -39,6 +42,11 @@ final class TransferEngine {
     private var checkpoints: [UUID: TransferCheckpoint] = [:]
     private var userIntents: [UUID: UserIntent] = [:]
     private var progressSamples: [UUID: [(date: Date, bytes: Int64)]] = [:]
+    private struct UploadTarget: Hashable {
+        let scope: UploadScope
+        let key: String
+    }
+    private var writingTargets = Set<UploadTarget>()
     private var runningUploads = 0
     private var runningDownloads = 0
     private let journal: any TransferJournaling
@@ -248,7 +256,8 @@ final class TransferEngine {
         bucket: OSSBucket?,
         settings: AppSettings,
         excludingSources: Set<URL> = [],
-        overwriteDestinations: [String: OSSObjectIdentity] = [:]
+        overwriteDestinations: [String: OSSObjectIdentity] = [:],
+        preflightFailure: String? = nil
     ) {
         enqueue(
             plan: plan,
@@ -259,7 +268,8 @@ final class TransferEngine {
             speedLimit: settings.uploadSpeedLimit,
             playCompleteSound: settings.playCompleteSound,
             excludingSources: excludingSources,
-            overwriteDestinations: overwriteDestinations
+            overwriteDestinations: overwriteDestinations,
+            preflightFailure: preflightFailure
         )
     }
 
@@ -401,6 +411,8 @@ final class TransferEngine {
         let removedIDs = Set(jobs.filter(\.isFinished).map(\.id))
         jobs.removeAll(where: \.isFinished)
         for id in removedIDs {
+            // A cancelled worker can still be reading its source while it unwinds.
+            if tasks[id] == nil { finishResource(id) }
             let checkpoint = checkpoints[id]
             let descriptor = retryDescriptors[id]
             Task { [weak self] in
@@ -472,6 +484,27 @@ final class TransferEngine {
         switch descriptor {
         case .upload(let upload):
             guard FileManager.default.fileExists(atPath: upload.sourceURL.path) else { return }
+            if let source = ownedUploadSources.removeValue(forKey: id),
+               var next = jobs.first(where: { $0.id == id }) {
+                // Hand ownership to one new job before starting it. Clearing the failed
+                // record or clicking Retry twice cannot delete the new job's input.
+                var retry = upload
+                retry.expectedDestination = nil
+                retry.needsPreparation = retry.options.convertHEIC && Self.isConvertibleHEIC(source)
+                next.id = UUID()
+                next.status = .queued
+                next.finishedAt = nil
+                next.errorMessage = nil
+                next.transferred = 0
+                jobs.append(next)
+                ownedUploadSources[next.id] = source
+                persistedRetries[next.id] = persistedRetries.removeValue(forKey: id)
+                retryDescriptors[id] = nil
+                retryDescriptors[next.id] = .upload(retry)
+                persistJournal()
+                startTask(for: next.id)
+                return
+            }
             Task {
                 let plan = await Self.planUploads(
                     urls: [upload.sourceURL],
@@ -501,11 +534,6 @@ final class TransferEngine {
         case .download(let download):
             var overwriteDestinations: [URL: LocalFileIdentity] = [:]
             if let identity = download.overwriteIdentity {
-                overwriteDestinations[download.destination.standardizedFileURL] = identity
-            } else if FileManager.default.fileExists(atPath: download.destination.path),
-                      let identity = try? LocalFileIdentity.capture(download.destination) {
-                // A failed attempt can leave an empty or partial file at the
-                // planned path. Retry means the user wants that download.
                 overwriteDestinations[download.destination.standardizedFileURL] = identity
             }
             enqueueDownloadJobs(
@@ -575,50 +603,52 @@ final class TransferEngine {
         speedLimit: TransferSpeedLimit,
         playCompleteSound: Bool,
         excludingSources: Set<URL> = [],
-        overwriteDestinations: [String: OSSObjectIdentity] = [:]
+        overwriteDestinations: [String: OSSObjectIdentity] = [:],
+        preflightFailure: String? = nil
     ) {
         concurrency = concurrentUploads
         uploadSpeedLimit = speedLimit
         for item in plan.items {
             if let failure = item.failure {
-                jobs.append(
-                    TransferJob(
-                        id: UUID(),
-                        kind: .upload,
-                        status: .failed,
-                        title: item.filename,
-                        objectKey: item.objectKey,
-                        localURL: item.sourceURL,
-                        transferred: 0,
-                        total: 0,
-                        errorMessage: failure,
-                        publicURL: nil,
-                        finishedAt: .now
-                    )
+                let job = TransferJob(
+                    id: UUID(),
+                    kind: .upload,
+                    status: .failed,
+                    title: item.filename,
+                    objectKey: item.objectKey,
+                    localURL: item.sourceURL,
+                    transferred: 0,
+                    total: 0,
+                    errorMessage: failure,
+                    publicURL: nil,
+                    finishedAt: .now
                 )
+                jobs.append(job)
+                finishedBatch.append(job)
                 item.resource.finish()
                 continue
             }
-            if excludingSources.contains(item.sourceURL) {
+            let ownsSource = plan.options.ownedTemporaryURLs.contains(item.sourceURL)
+            if excludingSources.contains(item.sourceURL) || (preflightFailure != nil && !ownsSource) {
                 item.resource.finish()
                 continue
             }
             let job = TransferJob(
                 id: UUID(),
                 kind: .upload,
-                status: .queued,
+                status: preflightFailure == nil ? .queued : .failed,
                 title: item.filename,
                 objectKey: item.objectKey,
-                localURL: item.fileURL,
+                localURL: preflightFailure == nil ? item.fileURL : item.sourceURL,
                 transferred: 0,
                 total: item.size,
-                errorMessage: nil,
+                errorMessage: preflightFailure,
                 publicURL: account.publicURL(
                     bucketName: client.bucket ?? bucket?.name ?? "",
                     bucket: bucket,
                     key: item.objectKey
                 ),
-                finishedAt: nil
+                finishedAt: preflightFailure == nil ? nil : .now
             )
             jobs.append(job)
             retryDescriptors[job.id] = .upload(
@@ -637,9 +667,13 @@ final class TransferEngine {
                     expectedDestination: overwriteDestinations[item.objectKey]
                 )
             )
+            if ownsSource {
+                item.resource.transferCleanup(of: item.sourceURL)
+                ownedUploadSources[job.id] = item.sourceURL
+            }
             if let sourceBookmark = try? bookmarks.makeBookmark(for: item.sourceURL) {
                 let preparedBookmark: Data?
-                if item.fileURL.standardizedFileURL != item.sourceURL.standardizedFileURL {
+                if preflightFailure == nil, item.fileURL.standardizedFileURL != item.sourceURL.standardizedFileURL {
                     preparedBookmark = try? bookmarks.makeBookmark(for: item.fileURL)
                 } else {
                     preparedBookmark = nil
@@ -653,21 +687,28 @@ final class TransferEngine {
                         imagesOnly: plan.options.imagesOnly,
                         convertHEIC: plan.options.convertHEIC,
                         playSound: playCompleteSound,
-                        preparedBookmark: preparedBookmark
+                        preparedBookmark: preparedBookmark,
+                        ownsTemporarySource: ownsSource ? true : nil
                     )
                 )
             }
-            resources[job.id] = item.resource
-            startTask(for: job.id)
+            if preflightFailure != nil {
+                finishedBatch.append(job)
+                item.resource.finish()
+            } else {
+                resources[job.id] = item.resource
+                startTask(for: job.id)
+            }
         }
         persistJournal()
         updateDockBadge()
+        notifyIfAllFinished()
     }
 
     private func runUpload(
         id: UUID,
         client: OSSClient,
-        key: String,
+        target: UploadTarget,
         fileURL: URL,
         contentType: String,
         acl: ObjectACL,
@@ -675,11 +716,12 @@ final class TransferEngine {
         playSound: Bool,
         expectedDestination: OSSObjectIdentity?
     ) async {
-        guard await waitForSlot(id: id, kind: .upload) else {
+        guard await waitForSlot(id: id, kind: .upload, target: target) else {
             await finishCancellation(id: id)
             return
         }
         defer {
+            writingTargets.remove(target)
             finishSlot(kind: .upload)
         }
         mutate(id) { $0.status = .running }
@@ -691,7 +733,7 @@ final class TransferEngine {
                 suppliedCheckpoint = nil
             }
             let integrityVerified = try await client.putObject(
-                key: key,
+                key: target.key,
                 fileURL: fileURL,
                 contentType: contentType,
                 acl: acl,
@@ -758,6 +800,7 @@ final class TransferEngine {
 
     private func startTask(for id: UUID) {
         guard let descriptor = retryDescriptors[id] else { return }
+        unfinishedBatchIDs.insert(id)
         let generation = (taskGenerations[id] ?? 0) &+ 1
         taskGenerations[id] = generation
         switch descriptor {
@@ -820,10 +863,48 @@ final class TransferEngine {
         // job marks it finished immediately, but the in-flight PUT may still be
         // unwinding as WriteOutcomeUncertain.
         guard activeCount == 0,
-              !jobs.contains(where: { $0.status == .paused }),
+              unfinishedBatchIDs.isEmpty,
+              !finishedBatch.isEmpty,
               tasks.isEmpty
         else { return }
-        onAllFinished?()
+        let batch = finishedBatch
+        finishedBatch.removeAll()
+        onAllFinished?(batch)
+    }
+
+    struct UploadScope: Hashable {
+        let accountID: UUID
+        let bucketName: String
+    }
+
+    // Window sessions share this engine. Hold the scope from the first
+    // occupancy read until the selected names are visible in jobs.
+    private var uploadPlanners: [UploadScope: [CheckedContinuation<Void, Never>]] = [:]
+
+    func acquireUploadPlanning(_ scope: UploadScope) async {
+        if uploadPlanners[scope] == nil {
+            uploadPlanners[scope] = []
+            return
+        }
+        await withCheckedContinuation { uploadPlanners[scope, default: []].append($0) }
+    }
+
+    func releaseUploadPlanning(_ scope: UploadScope) {
+        if uploadPlanners[scope]?.isEmpty == false {
+            uploadPlanners[scope]?.removeFirst().resume()
+        } else {
+            uploadPlanners.removeValue(forKey: scope)
+        }
+    }
+
+    func activeUploadKeys(in scope: UploadScope) -> Set<String> {
+        var keys = Set(writingTargets.filter { $0.scope == scope }.map(\.key))
+        for job in jobs where job.isActive || job.status == .paused {
+            if case .upload(let upload) = retryDescriptors[job.id], upload.target.scope == scope {
+                keys.insert(job.objectKey)
+            }
+        }
+        return keys
     }
 
     func hasActiveWork(accountID: UUID, bucketName: String) -> Bool {
@@ -885,7 +966,7 @@ final class TransferEngine {
         await runUpload(
             id: id,
             client: upload.client,
-            key: upload.objectKey,
+            target: upload.target,
             fileURL: fileURL,
             contentType: contentType,
             acl: upload.acl,
@@ -1039,20 +1120,29 @@ final class TransferEngine {
         }
     }
 
-    private func waitForSlot(id: UUID, kind: TransferKind) async -> Bool {
+    private func waitForSlot(id: UUID, kind: TransferKind, target: UploadTarget? = nil) async -> Bool {
         while !Task.isCancelled {
             guard let index = jobs.firstIndex(where: { $0.id == id }),
                   jobs[index].status == .queued
             else { return false }
-            let hasEarlierQueued = jobs[..<index].contains { $0.status == .queued && $0.kind == kind }
+            let hasEarlierQueued = jobs[..<index].contains { job in
+                guard job.status == .queued, job.kind == kind else { return false }
+                if case .upload(let upload) = retryDescriptors[job.id] {
+                    return !writingTargets.contains(upload.target)
+                }
+                return true
+            }
             let hasCapacity = kind == .upload
                 ? runningUploads < concurrency
                 : runningDownloads < downloadConcurrency
-            if hasCapacity && !hasEarlierQueued { break }
+            // Retries keep their original key. They must not race an in-flight
+            // create between its final HEAD and PUT, even if another slot is free.
+            if hasCapacity && !hasEarlierQueued && !(target.map(writingTargets.contains) ?? false) { break }
             try? await Task.sleep(for: .milliseconds(80))
         }
         guard !Task.isCancelled else { return false }
         if kind == .upload {
+            if let target { writingTargets.insert(target) }
             runningUploads += 1
         } else {
             runningDownloads += 1
@@ -1075,11 +1165,20 @@ final class TransferEngine {
 
     private func finishResource(_ id: UUID) {
         resources.removeValue(forKey: id)?.finish()
+        if jobs.first(where: { $0.id == id })?.status != .failed,
+           let source = ownedUploadSources.removeValue(forKey: id) {
+            try? FileManager.default.removeItem(at: source)
+        }
     }
 
     private func mutate(_ id: UUID, persist: Bool = true, _ body: (inout TransferJob) -> Void) {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let wasFinished = jobs[index].isFinished
         body(&jobs[index])
+        if persist, !wasFinished, jobs[index].isFinished {
+            unfinishedBatchIDs.remove(id)
+            finishedBatch.append(jobs[index])
+        }
         if persist { persistJournal() }
     }
 
@@ -1138,6 +1237,11 @@ final class TransferEngine {
     }
 
     private struct UploadRetryDescriptor: Sendable {
+        var target: UploadTarget {
+            UploadTarget(scope: UploadScope(accountID: account.id, bucketName: bucket?.name ?? client.bucket ?? ""),
+                         key: objectKey)
+        }
+
         var client: OSSClient
         var account: OSSAccount
         var bucket: OSSBucket?
@@ -1171,16 +1275,21 @@ final class TransferEngine {
     ) {
         switch retry {
         case .upload(let upload):
-            guard let account = accounts.first(where: { $0.id == upload.accountID }) else {
-                unavailableRetryReasons[id] = "原账号已不存在，无法重试。"
-                return
-            }
             guard let source = try? bookmarks.resolve(upload.sourceBookmark) else {
                 unavailableRetryReasons[id] = "原文件或文件夹权限已失效，请重新选择后再上传。"
                 return
             }
             guard FileManager.default.fileExists(atPath: source.path) else {
                 unavailableRetryReasons[id] = "原文件已移动或删除，请重新选择后再上传。"
+                return
+            }
+            if upload.ownsTemporarySource == true,
+               source.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+                    == FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path {
+                ownedUploadSources[id] = source
+            }
+            guard let account = accounts.first(where: { $0.id == upload.accountID }) else {
+                unavailableRetryReasons[id] = "原账号已不存在，无法重试。"
                 return
             }
             guard let client = try? clientProvider(account, upload.bucket) else {

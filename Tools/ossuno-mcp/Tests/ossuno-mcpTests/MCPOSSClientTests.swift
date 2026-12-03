@@ -79,6 +79,19 @@ final class MCPOSSClientTests: XCTestCase, @unchecked Sendable {
         super.tearDown()
     }
 
+    func testListBucketsFollowsNextMarker() async throws {
+        MockURLProtocol.setHandler { request in
+            let first = request.url?.query == nil
+            if !first { XCTAssertEqual(request.url?.query, "marker=a") }
+            let next = first ? "<NextMarker>a</NextMarker>" : ""
+            let xml = "<ListAllMyBucketsResult><Buckets><Bucket><Name>\(first ? "a" : "b")</Name></Bucket></Buckets>"
+                + "<IsTruncated>\(first)</IsTruncated>\(next)</ListAllMyBucketsResult>"
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(xml.utf8))
+        }
+        let buckets = try await makeClient().listBuckets()
+        XCTAssertEqual(buckets.map(\.name), ["a", "b"])
+    }
+
     func testListObjectsSendsContinuationToken() async throws {
         let recorder = RequestRecorder()
         MockURLProtocol.setHandler { request in
@@ -323,11 +336,77 @@ final class MCPOSSClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(recorder.requests.map(\.httpMethod), ["GET"])
     }
 
+    func testCreateOnlyMultipartCommitsWithGuardAndReturnsObjectETag() async throws {
+        try await checkMultipart(createOnly: true, changesVersioning: false)
+    }
+
+    func testCreateOnlyMultipartAbortsIfVersioningChanges() async throws {
+        try await checkMultipart(createOnly: true, changesVersioning: true)
+    }
+
+    func testMultipartSizingAtOSSPartCountLimit() throws {
+        let boundary = MCPOSSClient.partSize * 10_000
+        XCTAssertEqual(try MCPOSSClient.multipartPartSize(for: boundary), MCPOSSClient.partSize)
+        for size in [boundary + 1, 5 * 1024 * 1024 * 1024 * 10_000] as [Int64] {
+            let partSize = try MCPOSSClient.multipartPartSize(for: size)
+            XCTAssertLessThanOrEqual(1 + (size - 1) / partSize, 10_000)
+        }
+        XCTAssertThrowsError(try MCPOSSClient.multipartPartSize(for: .max))
+    }
+
+    func testAdaptiveUploadStreamsOneLargePartThenAbortsOnTruncatedSource() async throws {
+        let root = FileManager.default.temporaryDirectory
+        try XCTSkipUnless(try root.resourceValues(forKeys: [.volumeSupportsSparseFilesKey]).volumeSupportsSparseFiles == true)
+        let file = root.appending(path: UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let partBytes: UInt64 = 33 * 1024 * 1024
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: partBytes * 10_000)
+        try handle.close()
+
+        let recorder = RequestRecorder()
+        MockURLProtocol.setHandler { request in
+            recorder.append(request)
+            var data = Data()
+            if request.httpMethod == "POST" {
+                // Preserve exactly the first adaptive part. An 8 MiB loop
+                // would send four PUTs before discovering the truncation.
+                let writer = try FileHandle(forWritingTo: file)
+                try writer.truncate(atOffset: partBytes)
+                try writer.close()
+                data = Data("<InitiateMultipartUploadResult><UploadId>large</UploadId></InitiateMultipartUploadResult>".utf8)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                    headerFields: ["ETag": "part"])!, data)
+        }
+        do {
+            _ = try await makeClient().uploadFile(bucket: "bucket", key: "large", fileURL: file,
+                                                  contentType: nil, overwrite: true)
+            XCTFail("Expected truncated input to abort")
+        } catch let error as OSSServiceError {
+            XCTAssertEqual(error.code, "SourceFileChanged")
+        }
+        XCTAssertEqual(recorder.requests.map(\.httpMethod), ["POST", "PUT", "DELETE"])
+    }
+
     func testLargeUploadUsesMultipart() async throws {
+        try await checkMultipart(createOnly: false, changesVersioning: false)
+    }
+
+    private func checkMultipart(createOnly: Bool, changesVersioning: Bool) async throws {
         let recorder = RequestRecorder()
         MockURLProtocol.setHandler { request in
             recorder.append(request)
             let query = request.url?.query ?? ""
+            if query == "versioning" || request.httpMethod == "HEAD" {
+                let changed = changesVersioning && recorder.requests.filter { $0.url?.query == "versioning" }.count == 2
+                let xml = changed ? "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                                  : "<VersioningConfiguration/>"
+                let response = HTTPURLResponse(url: request.url!, statusCode: request.httpMethod == "HEAD" ? 404 : 200,
+                                               httpVersion: nil, headerFields: nil)!
+                return (response, Data(xml.utf8))
+            }
             if query.contains("uploads") {
                 return (
                     HTTPURLResponse(
@@ -350,9 +429,9 @@ final class MCPOSSClientTests: XCTestCase, @unchecked Sendable {
                 return (
                     HTTPURLResponse(
                         url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
-                        headerFields: ["ETag": "\"complete\""]
+                        headerFields: createOnly ? nil : ["ETag": "\"complete\""]
                     )!,
-                    Data()
+                    createOnly ? Data("<CompleteMultipartUploadResult><ETag>&quot;complete&quot;</ETag></CompleteMultipartUploadResult>".utf8) : Data()
                 )
             }
             return (
@@ -371,17 +450,24 @@ final class MCPOSSClientTests: XCTestCase, @unchecked Sendable {
         try handle.close()
         defer { try? FileManager.default.removeItem(at: file) }
 
-        let result = try await makeClient().uploadFile(
-            bucket: "bucket",
-            key: "large.bin",
-            fileURL: file,
-            contentType: "application/octet-stream",
-            overwrite: true
-        )
+        if changesVersioning {
+            do {
+                _ = try await makeClient().uploadFile(bucket: "bucket", key: "large.bin", fileURL: file,
+                                                      contentType: "application/octet-stream")
+                XCTFail("Expected versioning change to abort the upload")
+            } catch let error as OSSServiceError {
+                XCTAssertEqual(error.code, "BucketVersioningUnsafe")
+            }
+            XCTAssertEqual(recorder.requests.last?.httpMethod, "DELETE")
+            XCTAssertFalse(recorder.requests.contains { $0.httpMethod == "POST" && $0.url?.query == "uploadId=u-large" })
+            return
+        }
+        let result = try await makeClient().uploadFile(bucket: "bucket", key: "large.bin", fileURL: file,
+                                                       contentType: "application/octet-stream", overwrite: !createOnly)
         XCTAssertEqual(result.etag, "complete")
         XCTAssertEqual(result.size, MCPOSSClient.multipartThreshold + 1)
-        XCTAssertEqual(recorder.requests.map(\.httpMethod), ["POST", "PUT", "PUT", "POST"])
-        XCTAssertEqual(recorder.requests.first?.url?.query, "uploads")
+        XCTAssertEqual(recorder.requests.map(\.httpMethod), createOnly ? ["GET", "HEAD", "POST", "PUT", "PUT", "GET", "POST"] : ["POST", "PUT", "PUT", "POST"])
+        XCTAssertEqual(recorder.requests.last?.value(forHTTPHeaderField: "x-oss-forbid-overwrite"), createOnly ? "true" : nil)
         XCTAssertEqual(recorder.requests.last?.url?.query, "uploadId=u-large")
     }
 

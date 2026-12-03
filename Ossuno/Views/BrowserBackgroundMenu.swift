@@ -785,7 +785,7 @@ extension BrowserContextActions {
             onDownloadCurrent: { model.downloadCurrentPrefix() },
             onRefresh: {
                 if isSearch {
-                    Task { await model.runBucketSearch() }
+                    Task { await model.runBucketSearch(forceRefresh: true) }
                 } else {
                     Task { await model.refreshListing() }
                 }

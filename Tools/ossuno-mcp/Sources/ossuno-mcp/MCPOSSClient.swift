@@ -5,6 +5,16 @@ import Foundation
 final class MCPOSSClient: @unchecked Sendable {
     static let multipartThreshold: Int64 = 8 * 1024 * 1024
     static let partSize: Int64 = 8 * 1024 * 1024
+    static func multipartPartSize(for size: Int64) throws -> Int64 {
+        let maxParts: Int64 = 10_000
+        let maxPartSize: Int64 = 5 * 1024 * 1024 * 1024
+        guard size > 0, size <= maxParts * maxPartSize else {
+            throw OSSServiceError(statusCode: 0, code: "InvalidObjectSize",
+                                  message: "文件大小超出 OSS 分片上传范围", requestId: "")
+        }
+        return max(partSize, 1 + (size - 1) / maxParts)
+    }
+
     let profile: MCPOSSProfile
     private let redirectDelegate: OSSRedirectRejectingDelegate
     private let session: URLSession
@@ -149,8 +159,19 @@ final class MCPOSSClient: @unchecked Sendable {
     // MARK: - Operations
 
     func listBuckets() async throws -> [OSSBucket] {
-        let (data, _) = try await perform(method: "GET", bucket: nil)
-        return try OSSXML.buckets(from: data)
+        var buckets: [OSSBucket] = []
+        var seen = Set<String>()
+        var query: [(String, String)] = []
+        while true {
+            let (data, _) = try await perform(method: "GET", bucket: nil, query: query)
+            let page = try OSSXML.bucketPage(from: data)
+            buckets.append(contentsOf: page.buckets)
+            guard let marker = page.nextMarker else { return buckets }
+            guard seen.insert(marker).inserted else {
+                throw OSSServiceError(statusCode: 0, code: "InvalidPagination", message: "Bucket 列表分页标记重复", requestId: "")
+            }
+            query = [("marker", marker)]
+        }
     }
 
     func listObjects(
@@ -279,6 +300,44 @@ final class MCPOSSClient: @unchecked Sendable {
         )
     }
 
+    private func uploadPart(
+        from source: FileHandle, length: Int64, bucket: String, key: String, uploadID: String, number: Int
+    ) async throws -> HTTPURLResponse {
+        let query = [("partNumber", String(number)), ("uploadId", uploadID)]
+        let sourceChanged = OSSServiceError(statusCode: 0, code: "SourceFileChanged",
+                                            message: "本地文件在上传期间发生变化，请重新上传", requestId: "")
+        if length <= 32 * 1024 * 1024 {
+            let data = try source.read(upToCount: Int(length)) ?? Data()
+            guard data.count == length else { throw sourceChanged }
+            return try await perform(method: "PUT", bucket: bucket, key: key, query: query, body: data).1
+        }
+
+        // Adaptive parts can reach 5 GiB. Stage one part at a time so URLSession
+        // can stream it without holding that many bytes in the MCP process.
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let part = directory.appending(path: "part")
+        try Data().write(to: part)
+        let output = try FileHandle(forWritingTo: part)
+        do {
+            var remaining = length
+            while remaining > 0 {
+                try Task.checkCancellation()
+                guard let chunk = try source.read(upToCount: Int(min(Self.partSize, remaining))),
+                      !chunk.isEmpty else { throw sourceChanged }
+                try output.write(contentsOf: chunk)
+                remaining -= Int64(chunk.count)
+            }
+            try output.close()
+        } catch {
+            try? output.close()
+            throw error
+        }
+        return try await perform(method: "PUT", bucket: bucket, key: key, query: query, fileURL: part).1
+    }
+
     private func uploadFileMultipart(
         bucket: String,
         key: String,
@@ -286,6 +345,7 @@ final class MCPOSSClient: @unchecked Sendable {
         size: Int64,
         headers: [String: String]
     ) async throws -> UploadResult {
+        let chunkSize = try Self.multipartPartSize(for: size)
         let (initiated, _) = try await perform(
             method: "POST",
             bucket: bucket,
@@ -301,24 +361,10 @@ final class MCPOSSClient: @unchecked Sendable {
             var offset: Int64 = 0
             var partNumber = 1
             while offset < size {
-                let length = min(Self.partSize, size - offset)
-                try handle.seek(toOffset: UInt64(offset))
-                let chunk = try handle.read(upToCount: Int(length)) ?? Data()
-                guard chunk.count == length else {
-                    throw OSSServiceError(
-                        statusCode: 0,
-                        code: "SourceFileChanged",
-                        message: "本地文件在上传期间发生变化，请重新上传",
-                        requestId: ""
-                    )
-                }
-                let (_, http) = try await perform(
-                    method: "PUT",
-                    bucket: bucket,
-                    key: key,
-                    query: [("partNumber", String(partNumber)), ("uploadId", uploadID)],
-                    headers: [:],
-                    body: chunk
+                let length = min(chunkSize, size - offset)
+                let http = try await uploadPart(
+                    from: handle, length: length, bucket: bucket, key: key,
+                    uploadID: uploadID, number: partNumber
                 )
                 let etag = http.value(forHTTPHeaderField: "ETag")?
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\"")) ?? ""
@@ -334,15 +380,30 @@ final class MCPOSSClient: @unchecked Sendable {
                 offset += length
                 partNumber += 1
             }
-            let (_, completed) = try await perform(
+            var completionHeaders: [String: String] = [:]
+            if let forbidOverwrite = headers["x-oss-forbid-overwrite"] {
+                guard try await bucketVersioningStatus(bucket: bucket) == .unconfigured else {
+                    throw OSSServiceError(statusCode: 409, code: "BucketVersioningUnsafe",
+                                          message: "版本控制已改变，已取消分片上传", requestId: "")
+                }
+                completionHeaders["x-oss-forbid-overwrite"] = forbidOverwrite
+            }
+            let (data, completed) = try await perform(
                 method: "POST",
                 bucket: bucket,
                 key: key,
                 query: [("uploadId", uploadID)],
+                headers: completionHeaders,
                 body: OSSXML.completeMultipartUploadXML(parts: parts)
             )
-            let etag = completed.value(forHTTPHeaderField: "ETag")?
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"")) ?? parts.last?.etag ?? ""
+            let result = data.isEmpty ? nil : try OSSXML.parse(data)
+            if result?.name == "Error" { throw OSSXML.parseError(data, status: completed.statusCode) }
+            let rawETag = result?.child("ETag")?.string ?? completed.value(forHTTPHeaderField: "ETag") ?? ""
+            let etag = rawETag.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            guard !etag.isEmpty else {
+                throw OSSServiceError(statusCode: 0, code: "InvalidETag",
+                                      message: "OSS 未返回完整对象的 ETag，请核对上传结果", requestId: "")
+            }
             return UploadResult(
                 bucket: bucket,
                 key: key,

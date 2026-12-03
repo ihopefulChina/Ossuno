@@ -124,12 +124,12 @@ final class AppServices {
                 session.scheduleListingRefresh()
             }
         }
-        transfers.onAllFinished = { [weak self] in
+        transfers.onAllFinished = { [weak self] finished in
             guard let self else { return }
-            showMenuBarExtra = false
+            if !transfers.jobs.contains(where: { $0.status == .paused }) { showMenuBarExtra = false }
             guard settings.notifyWhenTransfersFinish else { return }
             TransferNotifier.shared.postQueueFinished(
-                jobs: transfers.jobs,
+                jobs: finished,
                 sound: settings.playCompleteSound
             )
         }

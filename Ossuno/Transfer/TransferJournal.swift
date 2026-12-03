@@ -72,6 +72,7 @@ struct PersistedUploadRetry: Codable, Equatable, Sendable {
     var playSound: Bool
     var allowOverwrite: Bool? = nil
     var preparedBookmark: Data? = nil
+    var ownsTemporarySource: Bool? = nil
 }
 
 struct PersistedDownloadRetry: Codable, Equatable, Sendable {

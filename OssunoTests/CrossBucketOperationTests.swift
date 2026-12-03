@@ -3,6 +3,14 @@ import Testing
 @testable import Ossuno
 
 struct CrossBucketOperationTests {
+    @Test func rootToRootCopyPreservesKeyAcrossBuckets() throws {
+        let owner = UUID()
+        let plan = try CrossBucketOperation.plan(sourceAccountID: owner, destinationAccountID: owner,
+                                                 sourceRegion: "r", destinationRegion: "r", destinationPrefix: "",
+                                                 objectKeys: ["cover.png"], folders: [:])
+        #expect(plan.mappings.first?.destinationKey == "cover.png")
+    }
+
     @Test func methodSelectionRequiresSameAccountAndRegionForServerSideCopy() {
         let account = UUID()
         #expect(CrossBucketOperation.method(sourceAccountID: account, destinationAccountID: account, sourceRegion: "cn-hangzhou", destinationRegion: "cn-hangzhou") == .serverSide)

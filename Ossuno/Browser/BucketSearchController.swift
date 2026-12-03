@@ -28,6 +28,7 @@ final class BucketSearchController {
     func search(
         query: BucketSearchQuery,
         now: Date = .now,
+        forceRefresh: Bool = false,
         pageLoader: @escaping @Sendable (String?) async throws -> ObjectListing
     ) async {
         generation += 1
@@ -35,6 +36,8 @@ final class BucketSearchController {
         activeQuery = query
         errorMessage = nil
 
+        searchTask?.cancel()
+        if forceRefresh { cache[query] = nil }
         if let cached = cachedSnapshot(for: query) {
             apply(cached)
             isSearching = false
@@ -46,7 +49,6 @@ final class BucketSearchController {
         snapshot = nil
         isSearching = true
 
-        searchTask?.cancel()
         let task = Task { [weak self] in
             await self?.performSearch(
                 query: query,
@@ -151,12 +153,12 @@ final class BucketSearchController {
         snapshot = nil
     }
 
-    func invalidate(accountID: UUID, bucketName: String) {
+    func invalidate(accountID: UUID, bucketName: String? = nil) {
         cache = cache.filter { query, _ in
-            query.accountID != accountID || query.bucketName != bucketName
+            query.accountID != accountID || (bucketName != nil && query.bucketName != bucketName)
         }
         if activeQuery?.accountID == accountID,
-           activeQuery?.bucketName == bucketName {
+           bucketName == nil || activeQuery?.bucketName == bucketName {
             clear()
         }
     }

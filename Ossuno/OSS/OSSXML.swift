@@ -46,9 +46,13 @@ enum OSSXML {
     }
 
     static func buckets(from data: Data) throws -> [OSSBucket] {
+        try bucketPage(from: data).buckets
+    }
+
+    static func bucketPage(from data: Data) throws -> (buckets: [OSSBucket], nextMarker: String?) {
         let root = try parse(data)
         let list = root.child("Buckets") ?? root
-        return list.children("Bucket").compactMap { node in
+        let buckets: [OSSBucket] = list.children("Bucket").compactMap { node in
             guard let name = node.child("Name")?.string, !name.isEmpty else { return nil }
             let location = node.child("Location")?.string ?? ""
             let region = node.child("Region")?.string ?? location.strippingOSSPrefix()
@@ -60,6 +64,11 @@ enum OSSXML {
                 createdAt: ISO8601DateParser.date(node.child("CreationDate")?.string)
             )
         }
+        guard root.child("IsTruncated")?.string.lowercased() == "true" else { return (buckets, nil) }
+        guard let marker = root.child("NextMarker")?.string, !marker.isEmpty else {
+            throw OSSServiceError(statusCode: 0, code: "InvalidPagination", message: "Bucket 列表缺少下一页标记", requestId: "")
+        }
+        return (buckets, marker)
     }
 
     static func listing(from data: Data) throws -> ObjectListing {

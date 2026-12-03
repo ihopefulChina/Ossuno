@@ -69,7 +69,7 @@ struct RootView: View {
             openSelection: { openFocusedItem(model) },
             refresh: {
                 if model.isBucketSearchActive {
-                    Task { await model.runBucketSearch() }
+                    Task { await model.runBucketSearch(forceRefresh: true) }
                 } else {
                     Task { await model.refreshListing() }
                 }
@@ -476,7 +476,7 @@ private struct RootPresentation: ViewModifier {
             }
             .confirmationDialog(model.deleteDialogTitle, isPresented: $model.wantsDeleteConfirmation, titleVisibility: .visible) {
                 Button("删除", role: .destructive) {
-                    Task { await model.deleteSelection() }
+                    model.confirmPendingDelete()
                 }
                 Button("取消", role: .cancel) {
                     model.cancelPendingDelete()

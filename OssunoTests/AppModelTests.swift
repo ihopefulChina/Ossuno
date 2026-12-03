@@ -1272,6 +1272,330 @@ struct AppModelTests {
         #expect(await transport.methods == ["HEAD"])
     }
 
+    @Test func bucketSwitchClearsActionableRowsEvenWhenListingFails() async throws {
+        let model = Self.model(account: Self.account(), bucket: Self.bucket(), transport: DeniedTransport())
+        var destination = Self.bucket()
+        destination.name = "other"
+        model.buckets.append(destination)
+        model.browser.objects = [OSSObject(key: "old.txt", size: 2, etag: "", lastModified: nil, storageClass: "")]
+        model.browser.selectAllVisible()
+        model.selectBucket(destination)
+        #expect(model.browser.visibleKeys.isEmpty)
+        try await Self.waitUntil { model.browser.errorMessage != nil }
+        model.selectAllVisible()
+        #expect(model.actionableSelectionKeys.isEmpty)
+    }
+
+    @Test func favoriteSurvivesUnavailableBucketList() async throws {
+        let account = Self.account()
+        let store = FavoriteStore(defaults: Self.defaults())
+        let favorite = FavoriteLocation(accountID: account.id, bucketName: "private", prefix: "photos/", name: "Photos")
+        store.add(favorite)
+        let model = AppModel(kind: .settings, services: AppServices(accounts: [account], favorites: store)) { _, _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        model.selectedAccountID = account.id
+        model.openFavorite(favorite)
+        try await Self.waitUntil { model.banner?.isError == true }
+        #expect(store.items.contains { $0.id == favorite.id })
+    }
+
+    @Test func downloadKeepBothChecksNumberedFilesOnDisk() async throws {
+        let model = Self.model(account: Self.account(), bucket: Self.bucket(), transport: DeniedTransport())
+        let previousPolicy = model.settings.transferConflictPolicy
+        defer { model.settings.transferConflictPolicy = previousPolicy }
+        model.settings.transferConflictPolicy = .keepBoth
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for leaf in ["a.png", "a 2.png"] { try Data().write(to: root.appending(path: leaf)) }
+        let object = OSSObject(key: "a.png", size: 10, etag: "a", lastModified: nil, storageClass: "")
+        await model.startDownloads(objects: [object], folders: [], to: root)
+        #expect(model.transfers.jobs.first?.localURL?.lastPathComponent == "a 3.png")
+        try await Self.waitUntil { model.transfers.jobs.first?.isFinished == true }
+    }
+
+    @Test func photoImportBindsTheDestinationBeforeLoading() throws {
+        let account = Self.account()
+        let bucket = Self.bucket()
+        let model = Self.model(account: account, bucket: bucket, transport: DeniedTransport())
+        model.browser.prefix = "original/"
+        let batch = try #require(model.photoImportBatch())
+        model.browser.prefix = "other/"
+        model.selectedBucketName = nil
+        #expect(batch.account.id == account.id)
+        #expect(batch.bucket.name == bucket.name && batch.client.bucket == bucket.name)
+        #expect(batch.prefix == "original/" && !batch.applyTemplate)
+    }
+
+    @Test func newerBucketSelectionWinsOverDelayedFavorite() async throws {
+        let transport = DelayedBucketTransport()
+        let account = Self.account()
+        let model = Self.model(account: account, bucket: Self.bucket(), transport: transport)
+        model.openFavorite(.init(accountID: account.id, bucketName: "slow", prefix: "photos/", name: "Photos"))
+        for _ in 0..<300 where !(await transport.waiting) { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(await transport.waiting)
+        var other = Self.bucket()
+        other.name = "later"
+        model.buckets.append(other)
+        model.selectBucket(other)
+        await transport.finishList()
+        try await Self.waitUntil { !model.isLoadingBuckets }
+        #expect(model.selectedBucketName == "later")
+        #expect(model.browser.prefix.isEmpty)
+    }
+
+    @Test func cloudReplaceReconfirmsAddedAndChangedDestinations() async throws {
+        for crossBucket in [false, true] {
+            for addObject in [false, true] {
+                let account = Self.account()
+                let bucket = Self.bucket()
+                let transport = ChangingConflictTransport()
+                let model = Self.model(account: account, bucket: bucket, transport: transport, versioningStatus: .enabled)
+                let payload = CloudDragPayload(
+                    accountID: account.id, bucketName: crossBucket ? "source" : bucket.name,
+                    sourceRegionID: bucket.regionID, objectKeys: ["src/a", "src/b"], folderPrefixes: [])
+                _ = await model.organizeCloud(payload, to: "", mode: .copy, conflictPolicy: .ask)
+                let initial = try #require(model.cloudConflictPrompt)
+                #expect(initial.conflictKeys == ["a"])
+                await transport.change(addObject: addObject)
+                model.resolveCloudConflicts(.replace)
+                try await Self.waitUntil { model.cloudConflictPrompt != nil }
+                let prompt = try #require(model.cloudConflictPrompt)
+                #expect(prompt.conflictKeys == (addObject ? ["a", "b"] : ["a"]))
+                #expect(prompt.identities != initial.identities)
+                #expect(model.crossBucketPreflight == nil)
+                #expect(await transport.writeCount == 0)
+            }
+        }
+    }
+
+    @Test func uploadKeepBothFindsAvailableNumberedKey() async throws {
+        for policy in [TransferConflictPolicy.ask, .keepBoth] {
+            let model = Self.model(account: Self.account(), bucket: Self.bucket(),
+                                   transport: NumberedUploadTransport(), versioningStatus: .enabled)
+            model.settings.transferConflictPolicy = policy
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let source = directory.appending(path: "a.txt")
+            try Data("input".utf8).write(to: source)
+            model.upload(urls: [source], to: "", applyTemplate: false)
+            if policy == .ask {
+                try await Self.waitUntil { model.overwritePrompt != nil }
+                model.keepBothOverwriteConflicts()
+            }
+            try await Self.waitUntil { model.transfers.jobs.first?.isFinished == true }
+            #expect(model.transfers.jobs.first?.objectKey == "a 3.txt")
+            #expect(model.transfers.jobs.first?.status == .completed)
+        }
+    }
+
+    @Test func downloadReservesNamesAccordingToVolumeCaseSensitivity() async throws {
+        let model = Self.model(account: Self.account(), bucket: Self.bucket(), transport: DeniedTransport())
+        model.settings.transferConflictPolicy = .keepBoth
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let objects = ["a.jpg", "A.jpg"].map { OSSObject(key: $0, size: 4, etag: "e", lastModified: nil, storageClass: "") }
+        await model.startDownloads(objects: objects, folders: [], to: root)
+        let sensitive = try root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
+        let names = model.transfers.jobs.compactMap { $0.localURL?.lastPathComponent }
+        #expect(names == ["a.jpg", sensitive == true ? "A.jpg" : "A 2.jpg"])
+        try await Self.waitUntil { model.transfers.jobs.allSatisfy(\.isFinished) }
+    }
+
+    @Test func preflightFailureKeepsOwnedPhotoForRetry() async throws {
+        let transport = RecoveringPhotoTransport()
+        let model = Self.model(account: Self.account(), bucket: Self.bucket(), transport: transport)
+        let file = FileManager.default.temporaryDirectory.appending(path: "photo-\(UUID()).jpg")
+        try Data("test".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var batch = try #require(model.photoImportBatch())
+        batch.urls = [file]
+        batch.ownedTemporaryURLs = [file]
+        model.finishPhotoImport(batch)
+        try await Self.waitUntil { model.banner?.isError == true }
+        let job = try #require(model.transfers.jobs.first)
+        #expect(job.status == .failed)
+        #expect(model.transfers.canRetry(job.id))
+        #expect(try Data(contentsOf: file) == Data("test".utf8))
+        #expect(await transport.putCount == 0)
+        await transport.allowRequests()
+        model.transfers.retry(job.id)
+        try await Self.waitUntil { model.transfers.jobs.last?.status == .completed }
+        #expect(await transport.putCount == 1)
+        model.transfers.clearFinished()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func concurrentWindowsReserveDistinctNumberedUploadKeys() async throws {
+        let stub = PendingNumberedUpload()
+        let account = Self.account()
+        let bucket = Self.bucket()
+        let services = AppServices(accounts: [account], settings: AppSettings(defaults: Self.defaults()))
+        let model = Self.model(
+            account: account, bucket: bucket, transport: stub, versioningStatus: .enabled, services: services)
+        let second = Self.model(
+            account: account, bucket: bucket, transport: stub, versioningStatus: .enabled, services: services)
+        model.settings.concurrentUploads = 3
+        model.settings.transferConflictPolicy = .keepBoth
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for group in ["one", "two"] {
+            let dir = root.appending(path: group)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appending(path: "a.txt")
+            try Data(group.utf8).write(to: file)
+            (group == "one" ? model : second).upload(urls: [file], to: "", applyTemplate: false)
+            if group == "one" {
+                for _ in 0..<300 where !(await stub.isWaiting) { try await Task.sleep(for: .milliseconds(5)) }
+                try #require(await stub.isWaiting)
+            }
+        }
+        try await Self.waitUntil { model.transfers.jobs.count == 2 && model.transfers.jobs.last?.status == .completed }
+        await stub.release()
+        try await Self.waitUntil { model.transfers.jobs.allSatisfy { $0.status == .completed } }
+        #expect(model.transfers.jobs.map(\.objectKey) == ["a 2.txt", "a 3.txt"])
+        #expect(await stub.writes == ["a 2.txt", "a 3.txt"])
+    }
+
+    @Test func retryWaitsForTheSameUploadKeyWhileOtherKeysCanProceed() async throws {
+        let account = Self.account()
+        let bucket = Self.bucket()
+        let transport = PendingNumberedUpload()
+        let model = Self.model(account: account, bucket: bucket, transport: transport, versioningStatus: .enabled)
+        let client = try #require(model.makeClient())
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "same.txt")
+        let other = root.appending(path: "other.txt")
+        try Data("first".utf8).write(to: source)
+        try Data("other".utf8).write(to: other)
+        let engine = model.transfers
+        let failed = await TransferEngine.planUploads(
+            urls: [source], prefix: "", template: "", applyTemplate: false,
+            options: .init(imagesOnly: false, convertHEIC: false, ownedTemporaryURLs: [source]))
+        engine.enqueue(
+            plan: failed, client: client, account: account, bucket: bucket,
+            settings: model.settings, preflightFailure: "Offline")
+        let failedID = try #require(engine.jobs.first?.id)
+        model.settings.concurrentUploads = 3
+        await engine.enqueueUploads(
+            urls: [source], client: client, account: account, bucket: bucket,
+            prefix: "", settings: model.settings)
+        for _ in 0..<300 where !(await transport.isWaiting) { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await transport.isWaiting)
+        engine.retry(failedID)
+        await engine.enqueueUploads(
+            urls: [other], client: client, account: account, bucket: bucket,
+            prefix: "", settings: model.settings)
+        try await Self.waitUntil { engine.jobs.last?.status == .completed }
+        #expect(await transport.writes == ["same.txt", "other.txt"])
+        await transport.release()
+        try await Self.waitUntil { engine.jobs.allSatisfy(\.isFinished) }
+        #expect(engine.jobs.map(\.status) == [.failed, .completed, .failed, .completed])
+        engine.clearFinished()
+    }
+
+    @Test func cloudConflictWithoutExactVersionDisablesReplacement() async throws {
+        let account = Self.account()
+        let bucket = Self.bucket()
+        let stub = PendingNumberedUpload()
+        let model = Self.model(account: account, bucket: bucket, transport: stub, versioningStatus: .enabled)
+        let payload = CloudDragPayload(
+            accountID: account.id, bucketName: "src", sourceRegionID: bucket.regionID,
+            objectKeys: ["a.txt"], folderPrefixes: [])
+        _ = await model.organizeCloud(payload, to: "", mode: .copy, conflictPolicy: .ask)
+        let prompt = try #require(model.cloudConflictPrompt)
+        #expect(prompt.identities["a.txt"]?.versionID == nil)
+        #expect(!prompt.canReplaceSafely)
+        model.resolveCloudConflicts(.replace)
+        #expect(model.cloudConflictPrompt?.id == prompt.id)
+        #expect(model.crossBucketPreflight == nil)
+    }
+
+    @Test func uploadReplaceRequiresAnImmutableVersionEvenOnEnabledBuckets() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "a.txt")
+        try Data("new".utf8).write(to: source)
+        for version in [nil, "", "null", " NULL "] as [String?] {
+            let transport = PendingNumberedUpload(existingVersion: version)
+            let model = Self.model(
+                account: Self.account(), bucket: Self.bucket(), transport: transport,
+                versioningStatus: .enabled)
+            model.settings.transferConflictPolicy = .replace
+            model.upload(urls: [source], to: "", applyTemplate: false)
+            try await Self.waitUntil { model.overwritePrompt != nil }
+            #expect(model.overwritePrompt?.canOverwriteSafely == false)
+            model.confirmOverwrite()
+            #expect(model.transfers.jobs.isEmpty)
+            #expect(await transport.writes.isEmpty)
+            model.cancelOverwrite()
+        }
+    }
+
+    @Test func missingFavoriteClearsRemovedBucketAndItsSelection() async throws {
+        let account = Self.account()
+        var removed = Self.bucket()
+        removed.name = "removed"
+        let model = Self.model(account: account, bucket: removed, transport: AccountTestTransport())
+        model.browser.imagesOnly = false
+        let old = OSSObject(key: "old.txt", size: 1, etag: "e", lastModified: nil, storageClass: "")
+        model.browser.objects = [old]
+        model.browser.replaceSelection([old.key])
+        model.openFavorite(
+            .init(accountID: account.id, bucketName: "obsolete", prefix: "photos/", name: "old favorite"))
+        try await Self.waitUntil { model.banner?.isError == true }
+        #expect(model.buckets.contains { $0.name == "website" })
+        #expect(model.selectedBucket == nil)
+        #expect(model.selectedBucketName == nil)
+        #expect(model.browser.objects.isEmpty)
+        #expect(model.actionableObjects.isEmpty)
+    }
+
+    @Test func keepBothSeparatesFilesFromDirectoryAliases() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = Self.model(account: Self.account(), bucket: Self.bucket(), transport: FolderFileDownloadTransport())
+        model.settings.transferConflictPolicy = .keepBoth
+        let objects = ["a", "A/b"].map { OSSObject(key: $0, size: 1, etag: "e", lastModified: nil, storageClass: "") }
+        await model.startDownloads(objects: objects, folders: [], to: root, preserveObjectKeyPath: true)
+        try await Self.waitUntil { model.transfers.jobs.count == 2 && model.transfers.jobs.allSatisfy(\.isFinished) }
+        #expect(model.transfers.jobs.allSatisfy { $0.status == .completed })
+        let urls = model.transfers.jobs.compactMap(\.localURL)
+        #expect(urls.map(\.lastPathComponent) == ["a", "b"])
+        let sensitive = try root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            .volumeSupportsCaseSensitiveNames
+        #expect(urls[1].deletingLastPathComponent().lastPathComponent == (sensitive == true ? "A" : "A 2"))
+        for url in urls { #expect(try Data(contentsOf: url) == Data("a".utf8)) }
+    }
+
+    @Test func keepBothRenamesAWholeDirectoryBlockedByAnExistingFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let existing = root.appending(path: "docs")
+        try Data("original".utf8).write(to: existing)
+        let keys = ["docs/x", "docs/y", "docs 2/z"]
+        let model = Self.model(account: Self.account(), bucket: Self.bucket(), transport: FolderFileDownloadTransport())
+        model.settings.transferConflictPolicy = .keepBoth
+        let objects = keys.map { OSSObject(key: $0, size: 1, etag: "e", lastModified: nil, storageClass: "") }
+        await model.startDownloads(objects: objects, folders: [], to: root, preserveObjectKeyPath: true)
+        try await Self.waitUntil {
+            model.transfers.jobs.count == keys.count && model.transfers.jobs.allSatisfy(\.isFinished)
+        }
+        #expect(model.transfers.jobs.allSatisfy { $0.status == .completed })
+        #expect(try Data(contentsOf: existing) == Data("original".utf8))
+        for path in ["docs 3/x", "docs 3/y", "docs 2/z"] {
+            #expect(try Data(contentsOf: root.appending(path: path)) == Data("a".utf8))
+        }
+    }
+
     private static func defaults() -> UserDefaults {
         let suite = "Ossuno.AppModelTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -1318,9 +1642,10 @@ struct AppModelTests {
         account: OSSAccount,
         bucket: OSSBucket,
         transport: any OSSHTTPTransport,
-        versioningStatus: OSSBucketVersioningStatus = .disabled
+        versioningStatus: OSSBucketVersioningStatus = .disabled,
+        services: AppServices? = nil
     ) -> AppModel {
-        let model = AppModel(kind: .settings, services: AppServices(accounts: [account])) { _, _ in
+        let model = AppModel(kind: .settings, services: services ?? AppServices(accounts: [account], settings: AppSettings(defaults: defaults()))) { _, _ in
             OSSClient(
                 credentials: OSSCredentials(
                     accessKeyId: "test",
@@ -1500,6 +1825,14 @@ private actor OrganizeLockUploadTransport: OSSHTTPTransport {
             data: Data(),
             temporaryDownloadURL: nil
         )
+    }
+}
+
+private struct DeniedTransport: OSSHTTPTransport {
+    func send(_ request: URLRequest, body: OSSHTTPBody, download: Bool,
+              onProgress: (@Sendable (Int64, Int64) -> Void)?) async throws -> OSSHTTPResult {
+        OSSHTTPResult(status: 403, headers: [:], data: Data("<Error><Code>AccessDenied</Code></Error>".utf8),
+                      temporaryDownloadURL: nil)
     }
 }
 
@@ -1694,5 +2027,111 @@ private actor BrowserSearchTransport: OSSHTTPTransport {
             data: Data(xml.utf8),
             temporaryDownloadURL: nil
         )
+    }
+}
+
+private actor DelayedBucketTransport: OSSHTTPTransport {
+    private var continuation: CheckedContinuation<Void, Never>?
+    var waiting: Bool { continuation != nil }
+    func finishList() { continuation?.resume(); continuation = nil }
+
+    func send(_ request: URLRequest, body: OSSHTTPBody, download: Bool,
+              onProgress: (@Sendable (Int64, Int64) -> Void)?) async throws -> OSSHTTPResult {
+        var xml = "<ListBucketResult/>"
+        if request.url?.host == "oss-cn-hangzhou.aliyuncs.com" {
+            await withCheckedContinuation { continuation = $0 }
+            let buckets = ["later", "slow"].map { "<Bucket><Name>\($0)</Name></Bucket>" }.joined()
+            xml = "<ListAllMyBucketsResult><Buckets>\(buckets)</Buckets></ListAllMyBucketsResult>"
+        }
+        return .init(status: 200, headers: [:], data: Data(xml.utf8), temporaryDownloadURL: nil)
+    }
+}
+
+private actor ChangingConflictTransport: OSSHTTPTransport {
+    var writeCount = 0
+    private var added = false
+    private var version = "v1"
+    func change(addObject: Bool) {
+        if addObject { added = true } else { version = "v2" }
+    }
+
+    func send(_ request: URLRequest, body: OSSHTTPBody, download: Bool,
+              onProgress: (@Sendable (Int64, Int64) -> Void)?) async throws -> OSSHTTPResult {
+        if request.httpMethod != "HEAD" { writeCount += 1 }
+        let missing = request.url?.path == "/b" && !added
+        return .init(status: missing ? 404 : 200, headers: ["Content-Length": "4", "ETag": "tag", "x-oss-version-id": version],
+                     data: Data(), temporaryDownloadURL: nil)
+    }
+}
+
+private struct NumberedUploadTransport: OSSHTTPTransport {
+    func send(_ request: URLRequest, body: OSSHTTPBody, download: Bool,
+              onProgress: (@Sendable (Int64, Int64) -> Void)?) async throws -> OSSHTTPResult {
+        let missing = request.httpMethod == "HEAD" && request.url?.lastPathComponent == "a 3.txt"
+        return .init(status: missing ? 404 : 200, headers: ["Content-Length": "4", "ETag": "tag", "x-oss-version-id": "v1"],
+                     data: Data(), temporaryDownloadURL: nil)
+    }
+}
+
+private actor PendingNumberedUpload: OSSHTTPTransport {
+    private let existingVersion: String?
+    init(existingVersion: String? = nil) { self.existingVersion = existingVersion }
+
+    var writes: [String] = []
+    private var published = Set<String>()
+    var continuation: CheckedContinuation<Void, Never>?
+    var isWaiting: Bool { continuation != nil }
+    func release() { continuation?.resume(); continuation = nil }
+    func send(
+        _ request: URLRequest, body: OSSHTTPBody, download: Bool,
+        onProgress: (@Sendable (Int64, Int64) -> Void)?
+    ) async throws -> OSSHTTPResult {
+        let key = request.url?.lastPathComponent ?? ""
+        if request.httpMethod == "PUT" {
+            writes.append(key)
+            let version = writes.count
+            if version == 1 { await withCheckedContinuation { continuation = $0 } }
+            published.insert(key)
+            return .init(
+                status: 200, headers: ["x-oss-version-id": "write-\(version)"], data: Data(), temporaryDownloadURL: nil)
+        }
+        if request.httpMethod == "HEAD" {
+            var headers = ["Content-Length": "3", "ETag": "original"]
+            headers["x-oss-version-id"] = existingVersion
+            return .init(
+                status: key == "a.txt" || published.contains(key) ? 200 : 404, headers: headers,
+                data: Data(), temporaryDownloadURL: nil)
+        }
+        return .init(status: 200, headers: [:], data: Data("<ListBucketResult/>".utf8), temporaryDownloadURL: nil)
+    }
+}
+
+private struct FolderFileDownloadTransport: OSSHTTPTransport {
+    func send(_ request: URLRequest, body: OSSHTTPBody, download: Bool, onProgress: (@Sendable (Int64, Int64) -> Void)?)
+        async throws -> OSSHTTPResult
+    {
+        if request.httpMethod == "HEAD" {
+            return .init(
+                status: 200, headers: ["Content-Length": "1", "ETag": "e"], data: Data(), temporaryDownloadURL: nil)
+        }
+        return .init(
+            status: 206, headers: ["Content-Range": "bytes 0-0/1", "ETag": "e"], data: Data("a".utf8),
+            temporaryDownloadURL: nil)
+    }
+}
+
+private actor RecoveringPhotoTransport: OSSHTTPTransport {
+    private var available = false
+    private(set) var putCount = 0
+
+    func allowRequests() { available = true }
+
+    func send(
+        _ request: URLRequest, body: OSSHTTPBody, download: Bool,
+        onProgress: (@Sendable (Int64, Int64) -> Void)?
+    ) async throws -> OSSHTTPResult {
+        if request.httpMethod == "PUT" { putCount += 1 }
+        let status = available ? (request.httpMethod == "HEAD" ? 404 : 200) : 403
+        return OSSHTTPResult(status: status, headers: [:], data: Data(), temporaryDownloadURL: nil)
     }
 }

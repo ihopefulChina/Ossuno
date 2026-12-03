@@ -793,7 +793,7 @@ struct TransferEngineTests {
         )
         let engine = TransferEngine()
         var finished = 0
-        engine.onAllFinished = { finished += 1 }
+        engine.onAllFinished = { _ in finished += 1 }
         let plan = TransferEngine.UploadPlan(
             items: [
                 Self.item(url: source, key: "cancel-running.txt", resource: TransferResource())
@@ -974,6 +974,61 @@ struct TransferEngineTests {
 
         #expect(engine.jobs.first?.errorMessage?.contains("HEIC") == true)
         #expect(await transport.requestPaths.isEmpty)
+    }
+
+    @Test func failedUploadRetainsOwnedSourceUntilRetryCompletesOrHistoryIsCleared() async throws {
+        for retry in [false, true] {
+            let source = try Self.temporaryFile(named: "photo.jpg")
+            defer { try? FileManager.default.removeItem(at: source) }
+            let plan = await TransferEngine.planUploads(
+                urls: [source], prefix: "photos/", template: "", applyTemplate: false,
+                options: .init(imagesOnly: false, convertHEIC: false, ownedTemporaryURLs: [source]))
+            let engine = TransferEngine()
+            engine.enqueue(plan: plan, client: Self.client(transport: RetryTransport()),
+                           account: Self.account(), bucket: nil, settings: Self.settings(concurrency: 1))
+            try await Self.waitUntil { engine.jobs.first?.status == .failed }
+            let id = try #require(engine.jobs.first?.id)
+            #expect(engine.canRetry(id))
+            if retry {
+                engine.retry(id)
+                #expect(!engine.canRetry(id))
+                engine.clearFinished()
+                try await Self.waitUntil { engine.jobs.last?.status == .completed }
+            } else {
+                engine.clearFinished()
+            }
+            #expect(!FileManager.default.fileExists(atPath: source.path))
+        }
+    }
+
+    @Test func restoredFailedPhotoKeepsOwnershipThroughRetry() async throws {
+        let source = try Self.temporaryFile(named: "photo.jpg")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let transport = RetryTransport()
+        let client = Self.client(transport: transport)
+        let journal = MemoryTransferJournal()
+        let bookmarks = FixedTransferBookmarks(bookmark: Data([5]), resolvedURL: source)
+        let account = Self.fixedAccount
+        let engine = TransferEngine(journal: journal, bookmarks: bookmarks, clientProvider: { _, _ in client })
+        let plan = await TransferEngine.planUploads(
+            urls: [source], prefix: "", template: "", applyTemplate: false,
+            options: .init(imagesOnly: false, convertHEIC: false, ownedTemporaryURLs: [source]))
+        engine.enqueue(plan: plan, client: client, account: account, bucket: nil, settings: Self.settings(concurrency: 1))
+        try await Self.waitUntil { engine.jobs.first?.status == .failed }
+        let restored = TransferEngine(journal: journal, bookmarks: bookmarks, clientProvider: { _, _ in client })
+        restored.restore(accounts: [account])
+        let id = try #require(restored.jobs.first?.id)
+        #expect(restored.canRetry(id))
+        restored.retry(id)
+        try await Self.waitUntil { restored.jobs.last?.status == .completed }
+        #expect(!FileManager.default.fileExists(atPath: source.path))
+    }
+
+    @Test func numberedAlternativesReserveLaterOriginalNames() {
+        for policy in [TransferConflictPolicy.replace, .keepBoth] {
+            let plan = TransferConflictPlanner.plan(keys: ["a.txt", "a.txt", "a 2.txt"], existing: [], policy: policy)
+            #expect(plan == [.useOriginal, .renamed("a 3.txt"), .useOriginal])
+        }
     }
 
     @Test func retryingAnUploadKeepsTheExactOriginalObjectKey() async throws {
@@ -1212,7 +1267,7 @@ struct TransferEngineTests {
         #expect(paths == Array(repeating: "/remote/download.txt", count: 4))
     }
 
-    @Test func failedDownloadRetryReplacesALeftoverDestination() async throws {
+    @Test func failedDownloadRetryPreservesAnIndependentDestination() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "ossuno-download-retry-leftover-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1237,12 +1292,12 @@ struct TransferEngineTests {
             scopedRoot: directory
         )
         try await Self.waitUntil { engine.jobs.first?.status == .failed }
-        try Data().write(to: destination)
+        try Data("local".utf8).write(to: destination)
         let failedID = try #require(engine.jobs.first?.id)
         engine.retry(failedID)
-        try await Self.waitUntil { engine.jobs.count == 2 && engine.jobs.last?.status == .completed }
+        try await Self.waitUntil { engine.jobs.count == 2 && engine.jobs.last?.status == .failed }
 
-        #expect(try Data(contentsOf: destination) == Data("membership-body".utf8))
+        #expect(try Data(contentsOf: destination) == Data("local".utf8))
     }
 
     @Test func unapprovedDownloadDestinationAppearingAfterPlanningIsPreserved() async throws {
@@ -1434,6 +1489,30 @@ struct TransferEngineTests {
         try await Self.waitUntil { await transport.requestCount == 4 }
         await transport.resumeAll()
         try await Self.waitUntil { engine.jobs.allSatisfy { $0.status == .completed } }
+    }
+
+    @Test func consecutivePreparationFailuresReportSeparateBatches() {
+        let engine = TransferEngine()
+        var notices: [[String]] = []
+        engine.onAllFinished = { jobs in notices.append(jobs.map(\.objectKey)) }
+        let settings = Self.settings(concurrency: 1)
+        for key in ["a", "b"] {
+            let url = URL(fileURLWithPath: "/\(key)")
+            var item = Self.item(url: url, key: key, resource: TransferResource())
+            item.failure = "Preparation failed"
+            engine.enqueue(plan: .init(items: [item], skipped: 0),
+                           client: Self.client(transport: CancellableUploadTransport()), account: Self.account(),
+                           bucket: nil, settings: settings)
+        }
+        #expect(notices == [["a"], ["b"]])
+    }
+
+    @Test func keepBothTestsNumberedDirectoriesAndReservesIncomingRoots() {
+        let occupied: Set<String> = ["photos/", "photos 2/"]
+        let plan = TransferConflictPlanner.plan(keys: ["photos/a.jpg", "photos 3/b.jpg"], existing: [],
+                                               policy: .keepBoth, folderRoots: ["photos/", "photos 3/"],
+                                               isOccupied: occupied.contains)
+        #expect(plan == [.renamed("photos 4/a.jpg"), .useOriginal])
     }
 
     private static func item(

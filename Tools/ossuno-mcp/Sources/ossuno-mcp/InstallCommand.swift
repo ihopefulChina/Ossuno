@@ -1,4 +1,5 @@
 import Foundation
+import TOMLDecoder
 
 /// `ossuno-mcp install` / `ossuno-mcp uninstall` — one-command registration
 /// into local MCP clients (Claude Desktop, Claude Code, Cursor, Trae,
@@ -339,7 +340,7 @@ enum InstallCommand {
             } else {
                 existing = ""
             }
-            return upsertTOMLSection(
+            return try upsertTOMLSection(
                 existing, section: "mcp_servers.\(serverKey)", body: launch.tomlLines,
                 removing: uninstalling)
         default:
@@ -399,41 +400,189 @@ enum InstallCommand {
         return String(decoding: data, as: UTF8.self) + "\n"
     }
 
-    /// Line-based upsert/removal of a `[section]` block in a TOML file.
-    /// The section spans from its header to the next table header or EOF.
+    /// Walk complete TOML statements so a multiline string or nested array can
+    /// contain header-like text without changing the active table.
     static func upsertTOMLSection(
         _ source: String, section: String, body: [String], removing: Bool
-    ) -> String {
-        var lines = source.components(separatedBy: "\n")
-        let header = "[\(section)]"
-        let targetPath = tomlDottedKey(section)
-        var index = 0
-        var replaced = false
-        while index < lines.count {
-            if tomlTablePath(lines[index]) == targetPath {
-                var end = index + 1
-                while end < lines.count {
-                    if tomlTableName(lines[end]) != nil { break }
-                    end += 1
-                }
-                let preserved = removing ? [] : preservedTOMLLines(lines[index + 1..<end])
-                let replacement = removing ? [] : ([header] + body + preserved)
-                lines.replaceSubrange(index..<end, with: replacement)
-                replaced = true
-                break
+    ) throws -> String {
+        let original = try TOMLTable(source: source)
+        let lines = source.components(separatedBy: "\n")
+        guard let target = tomlDottedKey(section), let server = target.last else { throw InstallError.invalidTOML }
+        func hasServer(in root: TOMLTable) throws -> Bool {
+            var parent = root
+            for key in target.dropLast() {
+                guard parent.contains(key: key) else { return false }
+                parent = try parent.table(forKey: key)
             }
+            return parent.contains(key: server)
+        }
+        if removing, try !hasServer(in: original) { return source }
+        var output: [String] = []
+        var currentTable: [String] = []
+        var omitTable = false
+        var replaced = false
+
+        func rewriteAssignment(_ statement: String) throws {
+            guard let equals = firstUnquoted("=", in: statement),
+                  let relative = tomlDottedKey(String(statement[..<equals])) else { throw InstallError.invalidTOML }
+            let path = currentTable + relative
+            guard path.starts(with: target) || target.starts(with: path) else {
+                output.append(statement)
+                return
+            }
+            if removing && path.starts(with: target) { return }
+            if !removing, target.starts(with: currentTable), path.starts(with: target), !replaced {
+                let prefix = target.dropFirst(currentTable.count).map(tomlString).joined(separator: ".")
+                output += body.map { prefix.isEmpty ? $0 : prefix + "." + $0 }
+                replaced = true
+            }
+            if path == target + ["command"] || path == target + ["args"] { return }
+            if target.starts(with: path) {
+                // Expand only the inline table crossing the managed path. Keep
+                // sibling values (including arrays and quoted strings) verbatim.
+                let value = statement[statement.index(after: equals)...]
+                let prefix = relative.map(tomlString).joined(separator: ".")
+                for field in try inlineFields(value) {
+                    try rewriteAssignment(prefix + "." + field)
+                }
+            } else {
+                output.append(statement)
+            }
+        }
+
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("[") {
+                let isArray = trimmed.hasPrefix("[[")
+                let header = isArray ? String(trimmed.dropFirst()) : trimmed
+                guard let path = tomlTablePath(header, array: isArray) else { throw InstallError.invalidTOML }
+                currentTable = path
+                omitTable = removing && path.starts(with: target)
+                if path == target {
+                    guard !isArray, !replaced else { throw InstallError.invalidTOML }
+                    replaced = true
+                    if !removing {
+                        output.append(line)
+                        output.append(contentsOf: body)
+                    }
+                } else if !omitTable {
+                    output.append(line)
+                }
+                index += 1
+                continue
+            }
+
+            let start = index
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                index += 1
+                if !omitTable { output.append(line) }
+                continue
+            }
+            guard let equals = firstUnquoted("=", in: line) else { throw InstallError.invalidTOML }
+            var value = TOMLValueState()
+            try value.consume(String(line[line.index(after: equals)...]))
             index += 1
+            while !value.finished {
+                guard index < lines.count else { throw InstallError.invalidTOML }
+                try value.consume(lines[index])
+                index += 1
+            }
+            if !omitTable {
+                try rewriteAssignment(lines[start..<index].joined(separator: "\n"))
+            }
         }
         if !replaced && !removing {
-            // Append at end of file; ensure exactly one blank line separation.
-            while lines.last == "" { lines.removeLast() }
-            lines.append("")
-            lines.append(header)
-            lines.append(contentsOf: body)
+            while output.last == "" { output.removeLast() }
+            if !output.isEmpty { output.append("") }
+            output.append("[\(section)]")
+            output.append(contentsOf: body)
         }
-        // Normalize: strip trailing blank lines, single trailing newline.
-        while lines.last == "" { lines.removeLast() }
-        return lines.joined(separator: "\n") + "\n"
+        while output.last == "" { output.removeLast() }
+        let updated = output.joined(separator: "\n") + "\n"
+        let parsed = try TOMLTable(source: updated)
+        guard try hasServer(in: parsed) == !removing else { throw InstallError.invalidTOML }
+        if !removing {
+            var entry = parsed
+            for key in target { entry = try entry.table(forKey: key) }
+            let expected = try TOMLTable(source: body.joined(separator: "\n"))
+            guard try entry.string(forKey: "command") == expected.string(forKey: "command"),
+                  entry.contains(key: "args") == expected.contains(key: "args") else { throw InstallError.invalidTOML }
+            if expected.contains(key: "args") {
+                func arguments(_ table: TOMLTable) throws -> [String] {
+                    let array = try table.array(forKey: "args")
+                    return try (0..<array.count).map { try array.string(atIndex: $0) }
+                }
+                guard try arguments(entry) == arguments(expected) else { throw InstallError.invalidTOML }
+            }
+        }
+        return updated
+    }
+
+    private static func inlineFields(_ value: Substring) throws -> [String] {
+        var input = value.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        guard input.popFirst() == "{" else { throw InstallError.invalidTOML }
+        var scanner = TOMLValueState()
+        var fields: [String] = []
+        var field = ""
+        while let ch = input.first {
+            if scanner.finished && (ch == "," || ch == "}") {
+                let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { fields.append(trimmed) }
+                if ch == "}" { return fields }
+                input.removeFirst()
+                field = ""
+            } else if scanner.quote == nil && ch == "#" {
+                input = input.drop(while: { !$0.isNewline })
+            } else {
+                let before = input
+                try scanner.consumeToken(&input)
+                field += before[..<input.startIndex]
+            }
+        }
+        throw InstallError.invalidTOML
+    }
+
+    private struct TOMLValueState {
+        var closers: [Character] = []
+        var quote: Character?
+        var multiline = false
+        var finished: Bool { closers.isEmpty && quote == nil }
+
+        mutating func consume(_ line: String) throws {
+            var chars = line[...]
+            while !chars.isEmpty { try consumeToken(&chars) }
+            if quote != nil && !multiline { throw InstallError.invalidTOML }
+        }
+
+        mutating func consumeToken(_ chars: inout Substring) throws {
+            guard let ch = chars.popFirst() else { return }
+            if let quote {
+                if ch == "\\", quote == "\"" {
+                    _ = chars.popFirst()
+                } else if ch == quote {
+                    if multiline {
+                        guard chars.starts(with: String(repeating: quote, count: 2)) else { return }
+                        chars = chars.dropFirst(2)
+                        // One or two literal quotes can precede the closing delimiter.
+                        for _ in 0..<2 where chars.first == quote { chars.removeFirst() }
+                    }
+                    self.quote = nil
+                    multiline = false
+                }
+            } else if ch == "#" {
+                chars = chars[chars.endIndex...]
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+                multiline = chars.starts(with: String(repeating: ch, count: 2))
+                if multiline { chars = chars.dropFirst(2) }
+            } else if ch == "[" || ch == "{" {
+                closers.append(ch == "[" ? "]" : "}")
+            } else if ch == "]" || ch == "}" {
+                guard closers.popLast() == ch else { throw InstallError.invalidTOML }
+            }
+        }
     }
 
     static func encodedJSONForTesting(
@@ -449,23 +598,7 @@ enum InstallCommand {
         tomlTablePath(line)?.joined(separator: ".")
     }
 
-    private static func preservedTOMLLines(_ oldBody: ArraySlice<String>) -> [String] {
-        oldBody.compactMap { line -> String? in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { return nil }
-            if tomlTableName(line) != nil { return nil }
-            guard let key = tomlKey(line) else { return line }
-            if key == "command" || key == "args" { return nil }
-            return line
-        }
-    }
-
-    private static func tomlKey(_ line: String) -> String? {
-        guard let equals = firstUnquoted("=", in: line) else { return nil }
-        return tomlDottedKey(String(line[..<equals]))?.joined(separator: ".")
-    }
-
-    private static func tomlTablePath(_ line: String) -> [String]? {
+    private static func tomlTablePath(_ line: String, array: Bool = false) -> [String]? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.hasPrefix("[") else { return nil }
         var quote: Character?
@@ -492,8 +625,11 @@ enum InstallCommand {
             index = trimmed.index(after: index)
         }
         guard quote == nil, let closing else { return nil }
-        let remainder = trimmed[trimmed.index(after: closing)...]
-            .trimmingCharacters(in: .whitespaces)
+        var tail = trimmed[trimmed.index(after: closing)...]
+        if array {
+            guard tail.popFirst() == "]" else { return nil }
+        }
+        let remainder = tail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard remainder.isEmpty || remainder.hasPrefix("#") else { return nil }
         return tomlDottedKey(String(trimmed[trimmed.index(after: trimmed.startIndex)..<closing]))
     }
@@ -501,60 +637,14 @@ enum InstallCommand {
     /// Normalizes TOML bare, basic-quoted and literal-quoted dotted keys to
     /// semantic path segments. Values remain byte-for-byte preserved.
     private static func tomlDottedKey(_ raw: String) -> [String]? {
-        var result: [String] = []
-        var segment = ""
-        var quote: Character?
-        var escaped = false
-        var wasQuoted = false
-        var finishedQuoted = false
-        var index = raw.startIndex
-
-        func appendSegment() -> Bool {
-            let value = wasQuoted ? segment : segment.trimmingCharacters(in: .whitespaces)
-            guard !value.isEmpty else { return false }
-            result.append(value)
-            segment = ""
-            wasQuoted = false
-            finishedQuoted = false
-            return true
+        guard var table = try? TOMLTable(source: raw + " = true") else { return nil }
+        var path: [String] = []
+        while let key = table.keys.first {
+            path.append(key)
+            guard let child = try? table.table(forKey: key) else { break }
+            table = child
         }
-
-        while index < raw.endIndex {
-            let character = raw[index]
-            if let activeQuote = quote {
-                if activeQuote == "\"", escaped {
-                    switch character {
-                    case "\"", "\\": segment.append(character)
-                    case "n": segment.append("\n")
-                    case "r": segment.append("\r")
-                    case "t": segment.append("\t")
-                    default: return nil
-                    }
-                    escaped = false
-                } else if activeQuote == "\"", character == "\\" {
-                    escaped = true
-                } else if character == activeQuote {
-                    quote = nil
-                    finishedQuoted = true
-                } else {
-                    segment.append(character)
-                }
-            } else if character == "\"" || character == "'" {
-                guard segment.isEmpty, !wasQuoted else { return nil }
-                quote = character
-                wasQuoted = true
-            } else if character == "." {
-                guard appendSegment() else { return nil }
-            } else if character.isWhitespace {
-                // Whitespace is allowed around TOML dotted-key segments.
-            } else {
-                guard !finishedQuoted, !wasQuoted else { return nil }
-                segment.append(character)
-            }
-            index = raw.index(after: index)
-        }
-        guard quote == nil, !escaped, appendSegment() else { return nil }
-        return result
+        return path
     }
 
     private static func firstUnquoted(_ needle: Character, in line: String) -> String.Index? {
@@ -645,11 +735,14 @@ enum LaunchMode {
 
 enum InstallError: LocalizedError {
     case invalidJSON(String)
+    case invalidTOML
     case invalidMCPServers
     case unsupportedFormat(String)
 
     var errorDescription: String? {
         switch self {
+        case .invalidTOML:
+            return "配置文件中的 TOML 表或多行值格式无效，已保留原文件。"
         case .invalidJSON(let path):
             return "配置文件不是合法 JSON：\(path)（未修改原文件，请手动修复后重试）"
         case .invalidMCPServers:

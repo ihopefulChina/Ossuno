@@ -29,9 +29,11 @@ struct CrossBucketPreflight: Identifiable, Sendable {
     var destinationBucket: OSSBucket
     var sourceClient: OSSClient
     var destinationClient: OSSClient
-    var overwrite: Bool
+    var overwrite: Bool { conflictPolicy == .replace }
+    var conflictPolicy: TransferConflictPolicy
     var renamedConflicts: Int
     var existingDestinations: Set<String>
+    var expectedDestinations: [String: OSSObjectIdentity]
     var folderMoves: [CloudFavoriteMove]
 }
 
@@ -88,7 +90,8 @@ enum CrossBucketOperation {
         destinationRegion: String,
         destinationPrefix: String,
         objectKeys: [String],
-        folders: [String: [OSSObject]]
+        folders: [String: [OSSObject]],
+        sameBucket: Bool = false
     ) throws -> CrossBucketPlan {
         var mappings = objectKeys.map {
             CrossBucketMapping(
@@ -122,7 +125,7 @@ enum CrossBucketOperation {
         }
         try CloudObjectOperation.validate(mappings.map {
             CloudObjectMapping(sourceKey: $0.sourceKey, destinationKey: $0.destinationKey)
-        })
+        }, sameBucket: sameBucket)
         var bytes: Int64 = 0
         for mapping in mappings {
             let (sum, overflow) = bytes.addingReportingOverflow(max(0, mapping.expectedSize))

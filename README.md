@@ -61,12 +61,12 @@ Ossuno 把高频 OSS 操作放进一个符合 macOS 使用习惯的窗口：从�
 
 ### 安装
 
-1. 打开 [Ossuno 1.0.10 Release](https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.10)，下载与芯片匹配的安装包：[Apple Silicon（M 系列）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-arm64.dmg) · [Intel（x86_64）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.10/Ossuno-1.0.10-x86_64.dmg)。不确定架构时，在苹果菜单的「关于本机」中查看“芯片”或“处理器”。
+1. 打开 [Ossuno 1.0.11 Release](https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.11)，下载与芯片匹配的安装包：[Apple Silicon（M 系列）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-arm64.dmg) · [Intel（x86_64）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-x86_64.dmg)。不确定架构时，在苹果菜单的「关于本机」中查看“芯片”或“处理器”。
 2. 打开 DMG，将 Ossuno 拖入「应用程序」。
 3. 启动 Ossuno，添加一个权限最小化的 RAM 子账号，选择地域并打开 Bucket。
 
 > [!IMPORTANT]
-> **从 1.0.4 或更早版本升级到 1.0.5 或更高版本必须手动下载。** 1.0.5 将 Bundle ID 从 `studio.ossuno.oss` 更正为 `app.ihopeful.Ossuno`，Sparkle 只会为旧身份显示升级说明，不会直接替换应用。退出旧版后，下载对应芯片的 1.0.10 DMG 并将 Ossuno 拖入「应用程序」。1.0.5 起会迁移旧偏好与账号显示配置，并继续查找原钥匙串凭证；macOS 可能会要求你允许新应用身份访问钥匙串，也可能再次请求通知权限。已安装 1.0.5、1.0.6、1.0.7、1.0.8 或 1.0.9 的用户可通过应用内更新升级到 1.0.10。
+> **从 1.0.4 或更早版本升级到 1.0.5 或更高版本必须手动下载。** 1.0.5 将 Bundle ID 从 `studio.ossuno.oss` 更正为 `app.ihopeful.Ossuno`，Sparkle 只会为旧身份显示升级说明，不会直接替换应用。退出旧版后，下载对应芯片的 1.0.11 DMG 并将 Ossuno 拖入「应用程序」。1.0.5 起会迁移旧偏好与账号显示配置，并继续查找原钥匙串凭证；macOS 可能会要求你允许新应用身份访问钥匙串，也可能再次请求通知权限。已安装 1.0.5 至 1.0.10 的用户可通过应用内更新升级到 1.0.11。
 
 > [!WARNING]
 > 当前两个 DMG 均采用 **ad-hoc** 代码签名，不是 Developer ID 签名，且未经 Apple 公证。首次启动通常会被 Gatekeeper 拦截。请先确认安装包来自本仓库的 GitHub Releases，再前往「系统设置 → 隐私与安全」，在“安全性”区域选择「仍要打开」。详情见 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
@@ -98,10 +98,12 @@ Ossuno 把高频 OSS 操作放进一个符合 macOS 使用习惯的窗口：从�
 - Bucket 内支持重命名、拖放、复制、移动与删除；目标冲突时可以询问、跳过或保留两者。
 - 同账号、同地域的跨 Bucket 操作走 OSS 云端复制；跨账号或跨地域时会先提示，再通过当前 Mac 中转。
 - 将对象或文件夹拖到访达即可下载；多选会保留云端目录结构，本地已有同名文件时不会静默覆盖。
+- 多个窗口同时上传并选择「保留两者」时，共享队列会预留不同名称。照片导入遇到目标预检失败后，可在传输中心重试。
+- 下载和拖到访达时依据目标磁盘的大小写规则处理重名。若文件名与目录名相撞，「保留两者」会为其中一项分配新名称，目录中的文件仍归在一起。
 
 ### 暂停后继续
 
-大文件上传会保存 multipart upload ID 与已完成分片，下载会按固定字节范围写入临时文件。暂停、退出或短暂断网后，可以从检查点继续；OSS 返回 CRC64 时核对校验值，再原子发布本地文件。缺少 ETag 或 CRC64 的对象会改为整文件下载。
+大文件上传会保存 multipart upload ID 与已完成分片，下载会按固定字节范围写入临时文件。暂停、退出或短暂断网后，可以从检查点继续；OSS 返回 CRC64 时核对校验值，再原子发布本地文件。缺少 ETag 时会改为整文件下载，可用的版本标识与 CRC64 仍会参与校验。
 
 传输中心支持上传 / 下载独立并发数、暂停与继续、失败重试、队列置顶、速度与剩余时间、方向限速以及完成通知。传输进行时也可在菜单栏查看状态。
 
@@ -113,7 +115,7 @@ Ossuno 对可能覆盖或删除数据的操作采用“无法证明安全就取�
 - 默认继承 Bucket ACL。切换为公共权限前会说明影响并再次确认。
 - 路径穿越、符号链接逃逸、不完整分页和未解决的目标冲突会中止对应批量操作。
 - 覆盖要求目标 Bucket 已开启版本控制并返回精确 `versionId`；否则只能跳过、保留两者或取消。
-- 移动会先完成全部复制，再按精确版本删除来源。无法同时确认来源与目标版本时不会自动删源。
+- 跨 Bucket 移动会在提交前重新检查目标。选择「跳过」时，重查发现的同名目标和对应来源都会保留。启用版本控制的 Bucket 仍允许其他客户端在最后一次检查与复制之间写入同名对象。移动完成复制后只按精确版本删除已成功复制的来源。无法同时确认来源与目标版本时不会自动删源。
 - 保存 Content-Type、缓存策略、用户元数据或标签前会核对对象快照，并要求 Bucket 已开启版本控制。
 - Bucket 开启版本控制时，刚删除的对象可撤销；未开启版本控制时，云端删除不可恢复。
 - 应用内更新使用 Sparkle Ed25519 校验包完整性。该校验不等同于 Developer ID 身份验证或 Apple 公证。
@@ -195,7 +197,7 @@ xcodebuild \
 提交 Pull Request 前运行最窄相关测试；完整的本地检查入口为：
 
 ```bash
-REAL_OSS_SMOKE=0 xcodebuild \
+xcodebuild \
   -project Ossuno.xcodeproj \
   -scheme Ossuno \
   -destination 'platform=macOS,arch=arm64' \
@@ -207,7 +209,7 @@ REAL_OSS_SMOKE=0 xcodebuild \
 scripts/validate-website.sh
 ```
 
-公开测试不会读取真实 OSS 凭证；只有显式设置 `REAL_OSS_SMOKE=1` 才会执行真实 OSS 冒烟测试。贡献约定与完整检查清单见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+常规测试默认跳过真实 OSS。指定测试 Bucket、启用真实冒烟测试的方法见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 文档与支持
 

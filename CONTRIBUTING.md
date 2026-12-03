@@ -19,7 +19,7 @@ xcodebuild -resolvePackageDependencies \
 ## Before opening a pull request
 
 ```bash
-REAL_OSS_SMOKE=0 xcodebuild \
+xcodebuild \
   -project Ossuno.xcodeproj \
   -scheme Ossuno \
   -destination 'platform=macOS,arch=arm64' \
@@ -35,7 +35,13 @@ zsh -n scripts/*.sh
 plutil -lint Info.plist Ossuno/PrivacyInfo.xcprivacy
 ```
 
-不要把真实 OSS 凭证交给测试或 CI。只有显式设置 `REAL_OSS_SMOKE=1` 时，真实 OSS 冒烟测试才会运行；公开 CI 永远不设置该值。
+真实 OSS 冒烟测试默认跳过。要在本机运行，请先为第一个已保存账号准备已启用版本控制的测试 Bucket，并授予列举、读写、复制和清理对象版本的权限。将下例中的 Bucket 名替换为实际测试 Bucket。Xcode 会将以 `TEST_RUNNER_` 开头的变量传给测试进程。每次运行使用独立的 UUID 前缀，并在结束时按版本 ID 清理对象和删除标记。
+
+```sh
+TEST_RUNNER_REAL_OSS_SMOKE=1 TEST_RUNNER_OSSUNO_SMOKE_BUCKET=my-test-bucket \
+  xcodebuild -project Ossuno.xcodeproj -scheme Ossuno -destination 'platform=macOS' \
+  -only-testing:OssunoTests/RealOSSSmokeTests test
+```
 
 ## Change guidelines
 

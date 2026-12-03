@@ -2,13 +2,9 @@ import Foundation
 import UserNotifications
 
 enum TransferFinishNotice {
-    static func content(jobs: [TransferJob], now: Date = .now) -> (title: String, body: String)? {
-        let recent = jobs.filter { job in
-            guard job.isFinished, let finishedAt = job.finishedAt else { return false }
-            return now.timeIntervalSince(finishedAt) < 90
-        }
-        let completed = recent.filter { $0.status == .completed }
-        let failed = recent.filter { $0.status == .failed }
+    static func content(jobs: [TransferJob]) -> (title: String, body: String)? {
+        let completed = jobs.filter { $0.status == .completed }
+        let failed = jobs.filter { $0.status == .failed }
         if completed.isEmpty, failed.isEmpty {
             return nil
         }

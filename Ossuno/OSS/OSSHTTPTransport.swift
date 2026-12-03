@@ -14,12 +14,22 @@ struct OSSHTTPResult: Sendable {
 }
 
 protocol OSSHTTPTransport: Sendable {
+    func get(_ request: URLRequest, maximumBytes: Int) async throws -> OSSHTTPResult
+
     func send(
         _ request: URLRequest,
         body: OSSHTTPBody,
         download: Bool,
         onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> OSSHTTPResult
+}
+
+extension OSSHTTPTransport {
+    func get(_ request: URLRequest, maximumBytes: Int) async throws -> OSSHTTPResult {
+        let result = try await send(request, body: .none, download: false, onProgress: nil)
+        guard result.data.count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
+        return result
+    }
 }
 
 struct URLSessionOSSHTTPTransport: OSSHTTPTransport {
@@ -85,6 +95,21 @@ struct URLSessionOSSHTTPTransport: OSSHTTPTransport {
             data: data,
             temporaryDownloadURL: nil
         )
+    }
+
+    func get(_ request: URLRequest, maximumBytes: Int) async throws -> OSSHTTPResult {
+        let (bytes, response) = try await session.bytes(for: request, delegate: OSSRedirectRejectingDelegate())
+        defer { bytes.task.cancel() }
+        guard response.expectedContentLength <= Int64(maximumBytes) else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        return OSSHTTPResult(status: try Self.status(response), headers: Self.headers(response),
+                             data: data, temporaryDownloadURL: nil)
     }
 
     private static func status(_ response: URLResponse) throws -> Int {

@@ -4,6 +4,24 @@ import Testing
 
 @MainActor
 struct BrowserModelTests {
+    @Test func keyboardNavigationReusesListingUntilSortOrFilterChanges() {
+        let model = BrowserModel(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        model.objects = (0..<5_000).map { index in
+            OSSObject(key: "image-\((index * 4973) % 5000).jpg", size: 1, etag: "", lastModified: nil, storageClass: "")
+        }
+        let keys = model.orderedVisibleKeys
+        let start = ContinuousClock.now
+        for _ in 0..<100 { model.moveSelection(.next, extending: false) }
+        print("5000 objects, 100 keyboard selections: \(start.duration(to: .now))")
+        #expect(model.focusedKey == keys[99])
+        model.sortDirection = .descending
+        #expect(model.orderedVisibleKeys.first == keys.last)
+        model.searchText = "image-4999.jpg"
+        #expect(model.orderedVisibleKeys == ["image-4999.jpg"])
+        model.objects.removeAll()
+        #expect(model.orderedVisibleKeys.isEmpty)
+    }
+
     @Test func orderedSelectionIncludesFoldersBeforeObjects() {
         let model = Self.model()
 
@@ -717,7 +735,8 @@ struct BrowserModelTests {
             ],
             data: Data()
         )
-        var steps = [originalHead]
+        // Existence probe and the version captured for the replace policy.
+        var steps = [originalHead, originalHead]
         steps.append(contentsOf: Self.objectSnapshotSteps(
             etag: "original",
             versionID: "original-v1",
@@ -756,7 +775,7 @@ struct BrowserModelTests {
         #expect(fixture.model.banner?.text.contains("denied") == true)
         let methods = await transport.methods
         #expect(methods == [
-            "HEAD", "HEAD", "GET", "GET", "PUT",
+            "HEAD", "HEAD", "HEAD", "GET", "GET", "PUT",
             "HEAD", "HEAD", "GET", "GET", "HEAD", "PUT", "DELETE"
         ])
         let requests = await transport.recordedRequests()
@@ -1193,6 +1212,7 @@ struct BrowserModelTests {
         )
         let services = AppServices(
             accounts: [account],
+            settings: AppSettings(defaults: defaults()),
             favorites: FavoriteStore(defaults: defaults())
         )
         let model = AppModel(kind: .settings, services: services) { _, selectedBucket in

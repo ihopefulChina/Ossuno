@@ -633,7 +633,7 @@ struct TransferFinishNoticeTests {
                 objectKey: "a.txt",
                 transferred: 1,
                 total: 1,
-                finishedAt: .now
+                finishedAt: .now.addingTimeInterval(-160)
             ),
             TransferJob(
                 id: UUID(),
