@@ -37,7 +37,7 @@ case "--help", "-h":
           ossuno-mcp auth --help    查看凭证管理子命令
           ossuno-mcp --version      显示版本
 
-        支持的客户端：Claude Desktop、Claude Code、Cursor、Windsurf、Codex
+        支持的客户端：Claude Desktop、Claude Code、Cursor、Trae、Windsurf、Codex
         """)
     exitCode = 0
 default:

@@ -5,6 +5,7 @@ import Foundation
 
 struct XMLNode: Sendable {
     var name: String
+    var attributes: [String: String]
     var text: String
     var children: [XMLNode]
 
@@ -17,10 +18,6 @@ struct XMLNode: Sendable {
     }
 
     var string: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    /// Object keys, prefixes, and continuation tokens are opaque and may
-    /// contain leading or trailing spaces. Strip only pretty-print newlines.
-    var ossText: String { text.trimmingCharacters(in: .newlines) }
 }
 
 enum OSSXML {
@@ -29,7 +26,7 @@ enum OSSXML {
         let xml = XMLParser(data: data)
         xml.shouldResolveExternalEntities = false
         xml.delegate = parser
-        guard xml.parse(), let root = parser.root else {
+        guard xml.parse(), parser.errorMessage == nil, let root = parser.root else {
             throw OSSServiceError(statusCode: 0, code: "InvalidXML", message: parser.errorMessage ?? "无法解析响应", requestId: "")
         }
         return root
@@ -76,12 +73,14 @@ enum OSSXML {
 
     static func listing(from data: Data) throws -> ObjectListing {
         let root = try parse(data)
+        // Never trim opaque identifiers. Even a trailing newline may distinguish
+        // two real objects. Reject unsafe keys at deletion, not when listing.
         let folders = root.children("CommonPrefixes").compactMap { node -> OSSFolder? in
-            guard let prefix = node.child("Prefix")?.ossText, !prefix.isEmpty else { return nil }
+            guard let prefix = node.child("Prefix")?.text, !prefix.isEmpty else { return nil }
             return OSSFolder(prefix: prefix)
         }
         let objects = root.children("Contents").compactMap { node -> OSSObject? in
-            guard let key = node.child("Key")?.ossText, !key.isEmpty else { return nil }
+            guard let key = node.child("Key")?.text, !key.isEmpty else { return nil }
             return OSSObject(
                 key: key,
                 size: Int64(node.child("Size")?.string ?? "0") ?? 0,
@@ -95,11 +94,11 @@ enum OSSXML {
             folders: folders,
             objects: objects,
             isTruncated: truncated,
-            nextToken: root.child("NextContinuationToken")?.ossText
+            nextToken: root.child("NextContinuationToken")?.text
         )
     }
 
-    static func bucketVersioningStatus(from data: Data) throws -> OSSBucketVersioningStatus {
+    static func bucketVersioningStatus(from data: Data, forDeletion: Bool = false) throws -> OSSBucketVersioningStatus {
         let root = try parse(data)
         guard root.name.caseInsensitiveCompare("VersioningConfiguration") == .orderedSame else {
             throw OSSServiceError(
@@ -108,6 +107,23 @@ enum OSSXML {
                 message: "Bucket 版本控制响应根节点无效：\(root.name)",
                 requestId: ""
             )
+        }
+        // Only an empty configuration can authorize irreversible deletion.
+        if forDeletion {
+            let invalid = OSSServiceError(statusCode: 200, code: "InvalidVersioningResponse",
+                                          message: "版本控制响应不明确，已拒绝删除。", requestId: "")
+            let whitespace = CharacterSet(charactersIn: " \t\r\n")
+            guard root.name == "VersioningConfiguration",
+                  root.attributes.isEmpty || root.attributes == ["xmlns": "http://doc.oss-cn-hangzhou.aliyuncs.com"],
+                  root.text.trimmingCharacters(in: whitespace).isEmpty else { throw invalid }
+            guard let status = root.children.first else { return .unconfigured }
+            guard root.children.count == 1, status.name == "Status", status.attributes.isEmpty,
+                  status.children.isEmpty else { throw invalid }
+            switch status.text.trimmingCharacters(in: whitespace) {
+            case "Enabled": return .enabled
+            case "Suspended": return .suspended
+            default: throw invalid
+            }
         }
         guard let rawStatus = root.child("Status")?.string, !rawStatus.isEmpty else {
             return .unconfigured
@@ -193,12 +209,16 @@ private final class TreeParser: NSObject, XMLParserDelegate, @unchecked Sendable
     private var stack: [XMLNode] = []
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
-        stack.append(XMLNode(name: elementName, text: "", children: []))
+        stack.append(XMLNode(name: elementName, attributes: attributes, text: "", children: []))
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard !stack.isEmpty else { return }
         stack[stack.count - 1].text += string
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        self.parser(parser, foundCharacters: String(decoding: CDATABlock, as: UTF8.self))
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) {

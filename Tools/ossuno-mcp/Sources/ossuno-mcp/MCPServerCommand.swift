@@ -3,7 +3,7 @@ import MCP
 
 enum MCPServerCommand {
     /// 默认 Bucket：来自环境变量 OSSUNO_MCP_DEFAULT_BUCKET（由 MCP 客户端配置的 env 传入）。
-    /// 设置后所有工具的 bucket 参数变为可选，未传时自动回退到该值。
+    /// 仅供浏览、上传、下载和签名使用。删除始终要求明确的 Bucket。
     private static let defaultBucket: String? = {
         guard let raw = ProcessInfo.processInfo.environment["OSSUNO_MCP_DEFAULT_BUCKET"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
@@ -14,7 +14,7 @@ enum MCPServerCommand {
 
     static var serverInstructions: String {
         let defaultBucketLine = defaultBucket.map {
-            "- 用户未指定 Bucket 时，默认使用「\($0)」（来自环境变量 OSSUNO_MCP_DEFAULT_BUCKET）。"
+            "- 浏览、上传、下载和签名可默认使用「\($0)」（来自环境变量 OSSUNO_MCP_DEFAULT_BUCKET）。"
         } ?? "- 未设置默认 Bucket：用户未指定 Bucket 时，先 list_buckets 再与用户确认目标。"
         return """
         ossuno-mcp 让你直接操作用户的阿里云 OSS（凭证已保存在 macOS 钥匙串，无需向用户索要）。
@@ -29,7 +29,8 @@ enum MCPServerCommand {
         - upload_file 默认拒绝覆盖远端同名对象；只有用户明确确认后才能传 overwrite=true。
         - 下载不覆盖本地同名文件，遇到报错时与用户确认新路径。
         - 本地文件仅允许访问 OSSUNO_MCP_ALLOWED_ROOTS 配置的目录；默认是桌面、文稿、下载和临时目录。
-        - 删除、覆盖、批量操作前，先向用户复述范围并确认。
+        - \(MCPImageDeletion.instructions)
+        - 覆盖、批量操作前，先向用户复述范围并确认。
         - GB 级大文件建议用户改用 Ossuno App（分片上传、断点续传更完整）。
         """
     }
@@ -49,8 +50,9 @@ enum MCPServerCommand {
             ListTools.Result(tools: Self.toolDefinitions())
         }
 
+        let deletions = MCPImageDeletion()
         await server.withMethodHandler(CallTool.self) { params in
-            await Self.handleCall(params)
+            await Self.handleCall(params, deletions: deletions)
         }
 
         await server.withMethodHandler(ListPrompts.self) { _ in
@@ -61,7 +63,7 @@ enum MCPServerCommand {
             try Self.handleGetPrompt(params)
         }
 
-        let transport = StdioTransport()
+        let transport = MCPDeletionAwareTransport(deletions: deletions)
         do {
             try await server.start(transport: transport)
             // start() is non-blocking; wait until the message loop ends (stdin EOF).
@@ -102,7 +104,7 @@ enum MCPServerCommand {
             ])
         }
 
-        // 设置了默认 Bucket 时，bucket 参数变为可选，并把实际默认值写进描述让 AI 直接可见。
+        // 删除工具不使用默认 Bucket。
         let bucketRequired = defaultBucket == nil
         func bucketProp(_ label: String) -> Value {
             if let defaultBucket {
@@ -164,17 +166,26 @@ enum MCPServerCommand {
                 ], required: requiredBucket(["key"])),
                 annotations: .init(readOnlyHint: true)
             ),
-        ]
+        ] + MCPImageDeletion.tools
     }
 
     // MARK: - Dispatch
 
-    private static func handleCall(_ params: CallTool.Parameters) async -> CallTool.Result {
+    static func handleCall(
+        _ params: CallTool.Parameters,
+        deletions: MCPImageDeletion,
+        makeClient: () throws -> MCPOSSClient = { MCPOSSClient(profile: try ProfileStore.loadActive()) }
+    ) async -> CallTool.Result {
         let arguments = params.arguments ?? [:]
+        let deletion: ImageDeleteRequest?
+        do {
+            deletion = try ImageDeleteRequest(params)
+        } catch {
+            return errorResult(error.localizedDescription)
+        }
         let client: MCPOSSClient
         do {
-            let profile = try ProfileStore.loadActive()
-            client = MCPOSSClient(profile: profile)
+            client = try makeClient()
         } catch {
             return errorResult(
                 "\(error.localizedDescription)\n请先运行 `ossuno-mcp auth` 配置 OSS 凭证。"
@@ -182,13 +193,22 @@ enum MCPServerCommand {
         }
 
         do {
+            if let deletion {
+                let response = try await deletions.run(deletion, client: client)
+                let value = Value.object(response)
+                return CallTool.Result(
+                    content: [.text(text: encodeJSON(value), annotations: nil, _meta: nil)],
+                    structuredContent: Optional.some(value),
+                    isError: response["status"] == "stopped"
+                )
+            }
             switch params.name {
             case "list_buckets":
                 return try await listBuckets(client)
             case "list_objects":
                 return try await listObjects(client, arguments)
             case "upload_file":
-                return try await uploadFile(client, arguments)
+                return try await uploadFile(client, arguments, deletions: deletions)
             case "download_file":
                 return try await downloadFile(client, arguments)
             case "presign_url":
@@ -285,7 +305,9 @@ enum MCPServerCommand {
         return textResult(Self.encodeJSON(.object(payload)))
     }
 
-    private static func uploadFile(_ client: MCPOSSClient, _ arguments: [String: Value]) async throws -> CallTool.Result {
+    private static func uploadFile(
+        _ client: MCPOSSClient, _ arguments: [String: Value], deletions: MCPImageDeletion
+    ) async throws -> CallTool.Result {
         let bucket = try resolveBucket(arguments)
         guard let localPath = arguments["local_path"]?.mcpString, !localPath.isEmpty else {
             throw MissingArgumentError("local_path")
@@ -305,13 +327,11 @@ enum MCPServerCommand {
                 ?? contentTypeHint(forExtension: fileURL.pathExtension)
         )
         let overwrite = arguments["overwrite"]?.mcpBool ?? false
-        let result = try await client.uploadFile(
-            bucket: bucket,
-            key: key,
-            fileURL: stagedUpload.fileURL,
-            contentType: contentType,
-            overwrite: overwrite
-        )
+        let result = try await deletions.withUpload(bucket: bucket, key: key) { [key, source = stagedUpload.fileURL] in
+            try await client.uploadFile(
+                bucket: bucket, key: key, fileURL: source, contentType: contentType, overwrite: overwrite
+            )
+        }
         return textResult(Self.encodeJSON([
             "bucket": .string(result.bucket),
             "key": .string(result.key),
@@ -377,14 +397,6 @@ enum MCPServerCommand {
 
     private static func contentTypeHint(forExtension ext: String) -> String? {
         let table = [
-            "jpg": "image/jpeg",
-            "jpeg": "image/jpeg",
-            "png": "image/png",
-            "gif": "image/gif",
-            "webp": "image/webp",
-            "avif": "image/avif",
-            "svg": "image/svg+xml",
-            "heic": "image/heic",
             "pdf": "application/pdf",
             "json": "application/json",
             "txt": "text/plain",
@@ -396,7 +408,7 @@ enum MCPServerCommand {
             "mp3": "audio/mpeg",
             "zip": "application/zip",
         ]
-        return table[ext.lowercased()]
+        return MCPHTTPSafety.imageTypes[ext.lowercased()] ?? table[ext.lowercased()]
     }
 
     // MARK: - Prompts
@@ -442,7 +454,7 @@ enum MCPServerCommand {
                     3. upload_file 默认拒绝远端覆盖。只有用户明确确认要替换同名对象并理解版本控制暂停时可能不可逆后，才传 overwrite=true。
                     4. 下载前确认保存路径；本地已有同名文件会报错，此时与用户确认新路径，不建议直接覆盖。
                     5. 本地路径必须位于允许目录内，不得尝试绕过目录或符号链接限制。
-                    6. 删除、覆盖、批量操作，先向用户复述范围并获得确认。
+                    6. 先向用户确认覆盖及批量操作的范围。\(MCPImageDeletion.instructions)
                     7. GB 级大文件提醒用户改用 Ossuno App（分片上传、断点续传更完整）。
                     8. 回答简洁：给关键结果（key、URL、大小），不堆砌原始 JSON。
                     """))

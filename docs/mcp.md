@@ -5,6 +5,7 @@
 - 「看看我有哪些 Bucket」
 - 「把这个截图上传到 ossuno-assets 的 2026/08 文件夹」
 - 「给最新的发布包生成一个 24 小时有效的下载链接」
+- 「预览删除 demo-assets 桶里的 old/cover.jpg 和 old/banner.webp，我核对后再删」
 
 服务器通过 stdio 与 AI 客户端通信（由客户端按需拉起，无需保持运行），OSS 凭证保存在 macOS 钥匙串中，与 Ossuno App 的账号相互独立。
 
@@ -17,6 +18,25 @@
 | `upload_file` | 上传允许目录内的普通文件；大于 8 MiB 走分片上传。默认拒绝覆盖，只有用户明确确认后才传 `overwrite=true` |
 | `download_file` | 下载到允许目录；拒绝符号链接逃逸，本地已有同名文件时不覆盖 |
 | `presign_url` | 为私有 Bucket 的对象生成带签名的临时下载链接（默认 1 小时） |
+| `delete_object` | 预览或确认删除一张图片，显式传入 `bucket` 和 `key` |
+| `delete_objects` | 预览或确认删除同桶 1 至 20 张图片，显式传入 `bucket` 和 `keys`，逐项返回结果 |
+
+## 删除 OSS 图片
+
+从 ossuno-mcp 1.0.6 起可用。若客户端只列出 5 个工具，请检查实际启动命令和版本。删除需要 HTTPS Endpoint 和可显示确认弹窗的本机 Mac 会话。
+
+1. **先预览。** 调用 `delete_object` 时传入 `{"bucket":"demo-assets","key":"old/cover.jpg"}`。批量调用 `delete_objects` 时传入 `{"bucket":"demo-assets","keys":["old/cover.jpg","old/banner.webp"]}`。只读取版本状态和图片元数据，任何一项检查失败都不会签发令牌。
+2. **核对清单。** 检查 Bucket、每个 Key、大小、修改时间和是否永久删除。对部分看起来相同但编码不同的文件名，预览和确认弹窗会额外显示路径编码 `encoded_key`。执行时仍应提交原始 Key。一次性 `confirmation_token` 只在原会话内有效，5 分钟过期。令牌绑定账号、工具、Bucket、Key 及顺序。更换目标、过期或取消后请重新预览。
+3. **确认执行。** 用户同意后，在同一工具中原样提交目标，附上 `confirm=true` 和预览返回的 `confirmation_token`。若预览显示 `permanent=true`，必须先获得用户对永久删除的明确授权，并额外传入 `allow_permanent=true`。用户本人核对 Mac 弹窗里的清单编号、桶名和路径后再点确认。默认按钮为取消，45 秒未确认或无法弹窗都不执行。
+4. **检查结果。** 执行前先复核整批图片，之后逐张核对元数据和版本状态再删除。批量操作不会自动回滚，遇错即停。`items` 中的 `deleted` 表示已收到预期回执，`failed` 表示检查或请求失败，`unknown` 表示结果不确定，`skipped` 表示未执行。收到 `unknown` 时先核查 OSS 实际状态，禁止自动重试。
+
+### 删除边界
+
+- 列表原样保留 Key，删除时拒绝含换行符、不可见控制字符或默认可忽略 Unicode 字符的名称。禁止目录、前缀、通配符、URL 和重复项。不要删除特殊字符后再提交，这可能指向另一张图片。服务端要求常用图片扩展名与 HEAD 返回的 Content-Type 一致，例如 JPEG、PNG、WebP、GIF、SVG、AVIF、HEIC。不会下载图片验证文件内容。
+- 版本控制开启时只创建删除标记，返回 `delete_marker_version_id`，不指定历史版本。未开启时永久删除。暂停或状态不明确时直接拒绝。若配置了同步删除，其他 Bucket 的副本也可能受影响。参见[阿里云 DeleteObject](https://help.aliyun.com/zh/oss/developer-reference/deleteobject)。
+- 需要 `oss:GetBucketVersioning`、`oss:GetObject` 和 `oss:DeleteObject`，无需授予 `oss:DeleteObjectVersion`。建议将删除权限限定在需要清理的路径。
+- 客户端发出取消通知或关闭输入后，服务会停止尚未发出的删除操作，包括 JSON-RPC 批量请求中的删除。取消无法撤回已发往 OSS 的请求。如有中断，请先核实每张图片的状态。
+- 同一 MCP 会话会阻止同名上传与删除同时执行。OSS 的最终检查和删除是两次独立请求，其他客户端仍可能在其间改写同一 Key。请在删除期间暂停对目标的其他写入。
 
 ## 提示词
 
@@ -31,7 +51,9 @@
 
 ## 安装
 
-[`ossuno-mcp`](https://www.npmjs.com/package/ossuno-mcp) 已发布到 npm。需要 macOS 与 Node.js 18 或更高版本；`npx` 会按 Mac 架构下载 arm64 或 x64 预编译二进制。
+[`ossuno-mcp`](https://www.npmjs.com/package/ossuno-mcp) 已发布到 npm。需要 macOS 13 或更高版本与 Node.js 18 或更高版本；`npx` 会按 Mac 架构下载 arm64 或 x64 预编译二进制。
+
+桌面应用与 MCP 单独更新。若客户端固定了 npx 版本，请将启动参数中的包名改为 `ossuno-mcp@1.0.6`。若客户端使用全局安装的命令，请执行 `npm install -g ossuno-mcp@1.0.6`。重启客户端后应列出 7 个工具。
 
 ### 第一步：配置凭证
 
@@ -49,7 +71,7 @@ npx ossuno-mcp auth
 | `npx ossuno-mcp auth --remove <名称>` | 删除配置档案 |
 | `npx ossuno-mcp auth --test` | 验证当前凭证（调用 ListBuckets） |
 
-前置条件：macOS 与 Node ≥ 18（`node -v` 检查；没有的话 `brew install node`）。
+前置条件：macOS 13 或更高版本与 Node ≥ 18（`node -v` 检查；没有的话 `brew install node`）。
 
 ### 第二步：一键接入 AI 客户端
 
@@ -104,7 +126,7 @@ npx ossuno-mcp uninstall                # 移除注册
 
 日常主要用某一个 Bucket 时，可通过环境变量 `OSSUNO_MCP_DEFAULT_BUCKET` 设置默认值。设置后：
 
-- 所有工具的 `bucket` 参数变为可选，AI 不传时自动使用默认 Bucket；
+- 浏览对象、上传、下载和签名可省略 `bucket`。删除图片始终要求显式指定 `bucket`。
 - 默认桶名会直接写进工具描述和服务器说明，任何 AI 客户端一连上就能看到，无需额外解释。
 
 配置方式：在客户端的 MCP 服务条目里加 `env` 字段（各客户端通用）：
@@ -168,12 +190,12 @@ claude mcp add --scope user ossuno --env OSSUNO_MCP_DEFAULT_BUCKET=prod -- npx -
 
 ## 安全说明
 
-- AccessKey Secret 与 STS Token 只保存在 macOS 钥匙串，AI 客户端接触不到凭证本身。
+- AccessKey Secret 保存在 macOS 钥匙串中。AI 客户端收到的预签名链接包含 AccessKey ID、签名和使用 STS 时的临时令牌。持有链接的人可以在有效期内下载文件，请勿公开分享。
 - 建议使用权限最小化的 RAM 子账号，只授予需要的 Bucket 和动作。
-- `ossuno-mcp` 的凭证与 Ossuno App 的账号完全独立，删除一边不影响另一边。
+- `ossuno-mcp` 的凭证与 Ossuno App 的账号完全独立，移除凭证档案不会删除 OSS 文件。通过任一客户端删除云端图片，其他客户端也会看到变化。
 - 上传默认先调用 GetBucketVersioning，再检查远端对象并发送禁止覆盖请求头。版本状态查询失败，或 Bucket 处于 Enabled / Suspended 状态时会安全拒绝；只有用户明确确认替换后才允许传 `overwrite=true`。
 - 本地文件工具只能访问允许目录，并拒绝符号链接逃逸。
-- AI 只能执行上面 5 个工具覆盖的操作；创建 Bucket、改权限策略等控制台操作不在范围内。
+- AI 只能执行上面 7 个工具覆盖的操作，无法删除历史版本、创建 Bucket 或修改权限策略。
 - 大文件（GB 级）建议仍用 Ossuno App，分片上传与断点续传更完整。
 
 默认安全上传至少需要 `oss:PutObject`、`oss:GetBucketVersioning`，以及用于 HEAD 存在性检查的 `oss:GetObject`。缺少任一读取权限都会 fail-closed；不要让 Agent 自动改用 `overwrite=true` 绕过检查。Ossuno App 的对象复制与版本恢复还会使用 `oss:GetObjectAcl`、`oss:GetObjectVersion` 等动作，但它与 `ossuno-mcp` 使用相互独立的账号和 RAM 策略。

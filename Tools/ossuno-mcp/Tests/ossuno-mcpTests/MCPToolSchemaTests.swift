@@ -3,6 +3,26 @@ import XCTest
 @testable import ossuno_mcp
 
 final class MCPToolSchemaTests: XCTestCase, @unchecked Sendable {
+    func testImageDeletionRequiresExplicitBucketAndDefaultsToPreview() throws {
+        for (name, target) in [("delete_object", "key"), ("delete_objects", "keys")] {
+            let tool = try XCTUnwrap(MCPServerCommand.toolDefinitions().first { $0.name == name })
+            let properties = try schemaProperties(tool.inputSchema)
+            guard case .object(let schema) = tool.inputSchema else { return XCTFail() }
+            XCTAssertEqual(schema["required"], .array([.string("bucket"), .string(target)]))
+            XCTAssertEqual(schema["additionalProperties"], .bool(false))
+            for flag in ["confirm", "allow_permanent"] {
+                guard case .object(let field) = properties[flag] else { return XCTFail(flag) }
+                XCTAssertEqual(field["default"], .bool(false))
+            }
+            XCTAssertNotNil(properties["confirmation_token"])
+            XCTAssertNil(properties["prefix"])
+            XCTAssertNil(properties["version_id"])
+            XCTAssertEqual(tool.annotations.destructiveHint, true)
+            XCTAssertEqual(tool.annotations.idempotentHint, false)
+            XCTAssertTrue(MCPServerCommand.serverInstructions.contains(name))
+        }
+    }
+
     func testListObjectsExposesContinuationToken() throws {
         let tool = try XCTUnwrap(
             MCPServerCommand.toolDefinitions().first { $0.name == "list_objects" }

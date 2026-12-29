@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import ossuno_mcp
 
-private final class RequestRecorder: @unchecked Sendable {
+final class RequestRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [URLRequest] = []
 
@@ -19,7 +19,7 @@ private final class RequestRecorder: @unchecked Sendable {
     }
 }
 
-private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
     private static let lock = NSLock()
     nonisolated(unsafe) private static var storedHandler: Handler?

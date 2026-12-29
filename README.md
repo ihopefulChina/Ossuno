@@ -61,12 +61,12 @@ Ossuno 把高频 OSS 操作放进一个符合 macOS 使用习惯的窗口：从�
 
 ### 安装
 
-1. 打开 [Ossuno 1.0.11 Release](https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.11)，下载与芯片匹配的安装包：[Apple Silicon（M 系列）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-arm64.dmg) · [Intel（x86_64）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.11/Ossuno-1.0.11-x86_64.dmg)。不确定架构时，在苹果菜单的「关于本机」中查看“芯片”或“处理器”。
+1. 打开 [Ossuno 1.0.12 Release](https://github.com/ihopefulChina/Ossuno/releases/tag/v1.0.12)，下载与芯片匹配的安装包：[Apple Silicon（M 系列）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.12/Ossuno-1.0.12-arm64.dmg) · [Intel（x86_64）](https://github.com/ihopefulChina/Ossuno/releases/download/v1.0.12/Ossuno-1.0.12-x86_64.dmg)。不确定架构时，在苹果菜单的「关于本机」中查看“芯片”或“处理器”。
 2. 打开 DMG，将 Ossuno 拖入「应用程序」。
 3. 启动 Ossuno，添加一个权限最小化的 RAM 子账号，选择地域并打开 Bucket。
 
 > [!IMPORTANT]
-> **从 1.0.4 或更早版本升级到 1.0.5 或更高版本必须手动下载。** 1.0.5 将 Bundle ID 从 `studio.ossuno.oss` 更正为 `app.ihopeful.Ossuno`，Sparkle 只会为旧身份显示升级说明，不会直接替换应用。退出旧版后，下载对应芯片的 1.0.11 DMG 并将 Ossuno 拖入「应用程序」。1.0.5 起会迁移旧偏好与账号显示配置，并继续查找原钥匙串凭证；macOS 可能会要求你允许新应用身份访问钥匙串，也可能再次请求通知权限。已安装 1.0.5 至 1.0.10 的用户可通过应用内更新升级到 1.0.11。
+> **从 1.0.4 或更早版本升级到 1.0.5 或更高版本必须手动下载。** 1.0.5 将 Bundle ID 从 `studio.ossuno.oss` 更正为 `app.ihopeful.Ossuno`，Sparkle 只会为旧身份显示升级说明，不会直接替换应用。退出旧版后，下载对应芯片的 1.0.12 DMG 并将 Ossuno 拖入「应用程序」。1.0.5 起会迁移旧偏好与账号显示配置，并继续查找原钥匙串凭证；macOS 可能会要求你允许新应用身份访问钥匙串，也可能再次请求通知权限。已安装 1.0.5 至 1.0.11 的用户可通过应用内更新升级到 1.0.12。
 
 > [!WARNING]
 > 当前两个 DMG 均采用 **ad-hoc** 代码签名，不是 Developer ID 签名，且未经 Apple 公证。首次启动通常会被 Gatekeeper 拦截。请先确认安装包来自本仓库的 GitHub Releases，再前往「系统设置 → 隐私与安全」，在“安全性”区域选择「仍要打开」。详情见 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
@@ -138,7 +138,7 @@ Ossuno 对可能覆盖或删除数据的操作采用“无法证明安全就取�
 
 ## 让 AI 操作 OSS
 
-[`ossuno-mcp`](https://www.npmjs.com/package/ossuno-mcp) 是本仓库发布的独立 MCP 服务器，可接入支持本地标准输入输出（stdio）传输的 MCP 客户端。需要 macOS 和 Node.js 18 或更高版本。
+[`ossuno-mcp`](https://www.npmjs.com/package/ossuno-mcp) 是本仓库发布的独立 MCP 服务器，可接入支持本地标准输入输出（stdio）传输的 MCP 客户端。通过 npm 安装需要 macOS 13 或更高版本和 Node.js 18 或更高版本。
 
 ```bash
 npx ossuno-mcp auth       # 创建或更新凭证档案，并保存到 macOS 钥匙串
@@ -150,9 +150,11 @@ npx ossuno-mcp install    # 自动检测并注册本机已安装的 MCP 客户�
 
 > 列出 `design-assets` Bucket 的 `launch/` 目录，把桌面的 `hero.png` 上传到 `launch/2026/`，再生成一个 24 小时有效的临时链接。
 
-服务器暴露 5 个工具：`list_buckets`、`list_objects`、`upload_file`、`download_file` 与 `presign_url`，另带 OSS 专家和批量上传两个提示词。
+桌面版与 MCP 单独更新。若客户端固定了旧版本，请把启动参数改为 `ossuno-mcp@1.0.6` 并重启。1.0.6 版 MCP 提供 7 个工具，包括 `list_buckets`、`list_objects`、`upload_file`、`download_file`、`presign_url`、`delete_object` 和 `delete_objects`，另带 OSS 专家和批量上传两个提示词。
 
-MCP 的凭证与桌面 App 账号相互独立；默认仅允许访问桌面、文稿、下载与系统临时目录，并拒绝符号链接逃逸。上传默认拒绝覆盖，只有用户明确确认后才应使用 `overwrite=true`。它不提供删除对象、创建 Bucket 或修改权限策略的工具。
+删除只接受明确指定的 Bucket 和图片 Key，单次最多 20 张。先预览清单，确认后还需在 Mac 弹窗中批准。未开启版本控制时，永久删除需要单独授权。版本控制暂停或无法确认时拒绝删除。详见[图片删除流程](docs/mcp.md#删除-oss-图片)。
+
+MCP 的凭证与桌面 App 账号相互独立；默认仅允许访问桌面、文稿、下载与系统临时目录，并拒绝符号链接逃逸。上传默认拒绝覆盖，只有用户明确确认后才应使用 `overwrite=true`。MCP 不提供删除历史版本、创建 Bucket 或修改权限策略的工具。
 
 客户端配置、多账号档案、允许目录与故障排查请查看 [MCP 使用指南](docs/mcp.md)。
 

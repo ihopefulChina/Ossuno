@@ -4,6 +4,7 @@ import Observation
 
 enum AppLinks {
     static let website = URL(string: "https://ihopefulchina.github.io/Ossuno/")!
+    static let mcp = website.appendingPathComponent("mcp.html")
     static let privacy = URL(string: "https://ihopefulchina.github.io/Ossuno/privacy.html")!
     static let support = URL(string: "https://ihopefulchina.github.io/Ossuno/support.html")!
     static let github = URL(string: "https://github.com/ihopefulChina/Ossuno")!

@@ -22,6 +22,9 @@ final class MCPOSSClient: @unchecked Sendable {
     init(profile: MCPOSSProfile, configuration: URLSessionConfiguration? = nil) {
         self.profile = profile
         let config = configuration ?? URLSessionConfiguration.ephemeral
+        // Never satisfy a signed version or object preflight from a cached response.
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 3600
         let redirectDelegate = OSSRedirectRejectingDelegate()
@@ -198,13 +201,37 @@ final class MCPOSSClient: @unchecked Sendable {
         return listing
     }
 
-    func bucketVersioningStatus(bucket: String) async throws -> OSSBucketVersioningStatus {
-        let (data, _) = try await perform(
+    func bucketVersioningStatus(bucket: String, forDeletion: Bool = false) async throws -> OSSBucketVersioningStatus {
+        let (data, response) = try await perform(
             method: "GET",
             bucket: bucket,
             query: [("versioning", "")]
         )
-        return try OSSXML.bucketVersioningStatus(from: data)
+        guard !forDeletion || response.statusCode == 200 else {
+            throw ImageDeletionError("无法确认 Bucket 版本控制状态。")
+        }
+        return try OSSXML.bucketVersioningStatus(from: data, forDeletion: forDeletion)
+    }
+
+    func imageForDeletion(bucket: String, key: String, versioned: Bool) async throws -> DeleteImageSnapshot {
+        let (_, response) = try await perform(method: "HEAD", bucket: bucket, key: key)
+        return try DeleteImageSnapshot(key: key, response: response, versioned: versioned)
+    }
+
+    /// No versionId and no retries. A version-scoped DELETE would permanently remove data.
+    func deleteImage(bucket: String, key: String, versioned: Bool) async throws -> String? {
+        let (_, response) = try await perform(method: "DELETE", bucket: bucket, key: key)
+        let marker = response.value(forHTTPHeaderField: "x-oss-delete-marker")
+        let version = response.value(forHTTPHeaderField: "x-oss-version-id")
+        guard response.statusCode == 204 else { throw ImageDeletionError("删除响应异常。") }
+        if versioned, marker?.lowercased() == "true",
+           MCPHTTPSafety.validVersionID(version, allowNullVersion: false) {
+            return version
+        }
+        guard !versioned, marker == nil, version == nil else {
+            throw ImageDeletionError("删除回执与预期版本控制状态不符。")
+        }
+        return nil
     }
 
     struct UploadResult: Sendable {

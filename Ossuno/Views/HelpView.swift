@@ -71,7 +71,7 @@ struct HelpView: View {
                 Text("重命名和移动成功后，可以立即按 Command–Z 撤销。撤销只在原账号与原 Bucket 中生效。")
             }
             helpSection("撤销删除") {
-                Text("Bucket 已开启版本控制时，刚删除的项目可以立即按 Command–Z 撤销。未开启版本控制时，删除是永久的。")
+                Text("Bucket 已开启版本控制时，刚在本应用删除的项目可以立即按 Command–Z 撤销。未开启版本控制时，删除是永久的。")
             }
             helpSection("对象属性与跨 Bucket 整理") {
                 Text("“对象属性”写回 OSS 上的文件类型、缓存、下载文件名、自定义元数据和最多十个标签。保存后对这个对象立即生效；已开启版本控制的 Bucket 会因此产生一个新版本。")
@@ -79,6 +79,19 @@ struct HelpView: View {
             }
             helpSection("账号配置恢复") {
                 Text("Ossuno 会为可读取的账号配置保留上一份备份。主配置损坏时会自动恢复并保留损坏文件；若备份也不可读，请复制诊断信息并通过支持入口反馈。诊断信息不包含账号标识或密钥。")
+            }
+        case .mcp:
+            helpSection("让 AI 客户端访问 OSS") {
+                Text("ossuno-mcp 是单独安装的本机服务。更新桌面应用不会更新 MCP。请为 MCP 单独配置最小权限的 RAM 账号，勿将密钥粘贴到对话中。")
+                Link("查看安装、升级与客户端配置", destination: AppLinks.mcp)
+            }
+            helpSection("删除前核对图片") {
+                Text("从 MCP 1.0.6 起，可指定 Bucket 和完整路径删除单张图片，或一次删除同一 Bucket 中的最多 20 张图片。先核对预览清单，再在 Mac 弹窗中确认。预览 5 分钟后过期。")
+                Text("开启版本控制时，删除会创建删除标记。未开启时，永久删除需要单独授权。版本控制暂停或无法确认时，MCP 会停止操作。")
+                Text("桌面应用的撤销快捷键不能撤销 MCP 操作。批量删除中途停止时，请先检查每张图片的结果。")
+            }
+            helpSection("分享临时链接") {
+                Text("AI 客户端能看到生成的链接，其中包含 AccessKey ID、签名和使用 STS 时的临时令牌。持有链接的人可在有效期内下载文件，请勿公开分享。")
             }
         case .updates:
             helpSection("自动更新") {
@@ -158,6 +171,7 @@ private enum HelpTopic: String, CaseIterable, Identifiable {
     case gettingStarted
     case transfers
     case recovery
+    case mcp
     case updates
     case shortcuts
     case privacyAndSupport
@@ -170,6 +184,7 @@ private enum HelpTopic: String, CaseIterable, Identifiable {
         case .gettingStarted: "开始使用"
         case .transfers: "传输与冲突"
         case .recovery: "撤销与恢复"
+        case .mcp: "AI 与 MCP"
         case .updates: "软件更新"
         case .shortcuts: "键盘快捷键"
         case .privacyAndSupport: "隐私与支持"
@@ -181,6 +196,7 @@ private enum HelpTopic: String, CaseIterable, Identifiable {
         case .gettingStarted: "sparkles"
         case .transfers: "arrow.up.arrow.down"
         case .recovery: "arrow.uturn.backward.circle"
+        case .mcp: "terminal"
         case .updates: "arrow.triangle.2.circlepath"
         case .shortcuts: "command"
         case .privacyAndSupport: "lock.shield"

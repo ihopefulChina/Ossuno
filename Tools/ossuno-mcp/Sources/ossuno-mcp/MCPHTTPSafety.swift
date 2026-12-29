@@ -1,6 +1,21 @@
 import Foundation
 
 enum MCPHTTPSafety {
+    static let imageTypes = [
+        "jpg": "image/jpeg", "jpeg": "image/jpeg", "jfif": "image/jpeg", "png": "image/png",
+        "webp": "image/webp", "gif": "image/gif", "svg": "image/svg+xml", "avif": "image/avif",
+        "heic": "image/heic", "heif": "image/heif", "bmp": "image/bmp", "tif": "image/tiff",
+        "tiff": "image/tiff", "apng": "image/apng", "ico": "image/x-icon",
+    ]
+
+    // URLSession can combine duplicate response headers with a comma. A new
+    // delete marker must have a real ID, but older objects can have version "null".
+    static func validVersionID(_ value: String?, allowNullVersion: Bool) -> Bool {
+        guard let value, !value.isEmpty,
+              value.utf8.allSatisfy({ (0x21...0x7e).contains($0) && $0 != 0x2c }) else { return false }
+        return value.lowercased() != "null" || (allowNullVersion && value == "null")
+    }
+
     static func validatedContentType(_ raw: String?) throws -> String? {
         guard let raw else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)

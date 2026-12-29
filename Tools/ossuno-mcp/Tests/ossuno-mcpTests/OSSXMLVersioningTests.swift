@@ -34,6 +34,46 @@ final class OSSXMLVersioningTests: XCTestCase, @unchecked Sendable {
         try OSSXML.bucketVersioningStatus(from: Data(xml.utf8))
     }
 
+    func testDeletionOnlyTrustsUnambiguousVersionConfiguration() throws {
+        func parseForDeletion(_ xml: String) throws -> OSSBucketVersioningStatus {
+            try OSSXML.bucketVersioningStatus(from: Data(xml.utf8), forDeletion: true)
+        }
+        let namespace = #"xmlns="http://doc.oss-cn-hangzhou.aliyuncs.com""#
+        for attributes in ["", namespace] {
+            XCTAssertEqual(try parseForDeletion("<VersioningConfiguration \(attributes)/>"), .unconfigured)
+            XCTAssertEqual(try parseForDeletion("""
+                <VersioningConfiguration \(attributes)>
+                    <Status>Enabled</Status>
+                </VersioningConfiguration>
+                """), .enabled)
+        }
+        for invalid in [
+            #"<VersioningConfiguration Status="Suspended"/>"#,
+            #"<VersioningConfiguration xmlns="urn:wrong"/>"#,
+            #"<VersioningConfiguration xmlns="http://doc.oss-cn-hangzhou.aliyuncs.com" other="x"/>"#,
+            #"<VersioningConfiguration><Status flag="on">Enabled</Status></VersioningConfiguration>"#,
+            #"<VersioningConfiguration><Status xmlns="urn:other">Enabled</Status></VersioningConfiguration>"#,
+            "<VersioningConfiguration><Status>enabled</Status></VersioningConfiguration>",
+            "<VersioningConfiguration><Status> </Status></VersioningConfiguration>",
+            "<VersioningConfiguration>Suspended</VersioningConfiguration>",
+            "<VersioningConfiguration><Unknown/></VersioningConfiguration>",
+        ] {
+            XCTAssertThrowsError(try parseForDeletion(invalid), invalid)
+        }
+    }
+
+    func testPreservesOpaqueFolderAndContinuationValues() throws {
+        let xml = """
+            <ListBucketResult>
+                <CommonPrefixes><Prefix>&#13;folder/</Prefix></CommonPrefixes>
+                <NextContinuationToken>&#x2028;token&#10;</NextContinuationToken>
+            </ListBucketResult>
+            """
+        let listing = try OSSXML.listing(from: Data(xml.utf8))
+        XCTAssertEqual(listing.folders.first?.prefix, "\rfolder/")
+        XCTAssertEqual(listing.nextToken, "\u{2028}token\n")
+    }
+
     func testListingPreservesLeadingAndTrailingSpacesInKeys() throws {
         let xml = """
             <ListBucketResult>
